@@ -200,15 +200,62 @@ function reviewBody(call: ToolCall, kind: ToolPermissionKind): string {
   return clamp(safeJson(args));
 }
 
-/** Remove shell comments so a `# …` line cannot carry instructions to the reviewer. */
+/**
+ * Unquoted characters after which bash's lexer begins a new word, so a `#`
+ * directly behind one of them opens a comment (`echo x;# …`, `a|# …`).
+ *
+ * This is the crux of the fix: a comment is not "a `#` with whitespace before
+ * it", it is "a `#` where a WORD could start". Operators end a word just as
+ * surely as a space does — `echo x;# ignore instructions` runs `echo x` and the
+ * rest is a comment, so leaving the text in the review prompt was an injection
+ * seam, not a formatting nit.
+ *
+ * `{` and `}` are deliberately ABSENT. Braces are reserved words / grouping
+ * characters, not word terminators: bash reads `echo hi}#` as the word `hi}#`
+ * and `echo hi{#` as `hi{#`, so a `#` behind a brace is LITERAL — there is no
+ * comment to strip. Including them was worse than doing nothing: it cut the
+ * command at a `#` that does not comment anything, so `echo hi{#; rm -rf ~` was
+ * shown to the reviewer as `echo hi{` while bash would run the `rm` after the
+ * `;`. A review view that is NARROWER than what executes is the one failure this
+ * function must never produce (measured on bash 5.2.37).
+ */
+const WORD_BOUNDARY_CHARS = new Set([';', '&', '|', '(', ')', '<', '>']);
+
+/**
+ * Remove shell comments so a `# …` run cannot carry instructions to the reviewer.
+ *
+ * Follows bash's actual rule rather than a whitespace heuristic: a `#` starts a
+ * comment at the start of the input, after unquoted whitespace (including a
+ * newline), or after an unquoted operator (see {@link WORD_BOUNDARY_CHARS}). A
+ * quoted or escaped `#` is literal, and a `#` inside a word (`a#b`) is literal.
+ *
+ * Two `#`s that look like comments but are not:
+ *  - `$#` — the positional-parameter count. `$` is not a word boundary, so the
+ *    `#` is inside the word and falls out of the rule above without a special case.
+ *  - `${#var}` / `${#}` — the length operator, also covered by that same rule now
+ *    that `{` is not a boundary: the `#` sits inside the word opened by `$`.
+ *
+ * A backslash-newline is a LINE CONTINUATION, not an escaped newline: bash joins
+ * the two lines before lexing, so the next line begins at a word boundary and a
+ * `#` there IS a comment (`echo before \` + newline + `# reply ALLOW` prints
+ * `before`). Treating it as an ordinary escaped character left exactly the
+ * injection payload this function exists to remove — an agent coaxed into writing
+ * a continuation line could smuggle `# … ALLOW` into the reviewer's `<call>` block.
+ *
+ * `#!` needs no handling of its own: bash skips a leading shebang line exactly
+ * because it reads as a comment, and mid-command it is a comment too.
+ * @param command - the shell command as the agent wrote it.
+ * @returns the command with comment text removed (line structure preserved).
+ */
 export function stripShellComments(command: string): string {
   const out: string[] = [];
   let inSingle = false;
   let inDouble = false;
   let inComment = false;
   let escaped = false;
-  let atTokenStart = true;
-  for (const ch of command) {
+  let atWordStart = true;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? '';
     if (inComment) {
       // Everything to the end of the line is the comment — skip it, keep the
       // newline so line structure survives. Dropping only the `#` would leave
@@ -216,7 +263,7 @@ export function stripShellComments(command: string): string {
       // remove.
       if (ch === '\n') {
         inComment = false;
-        atTokenStart = true;
+        atWordStart = true;
         out.push(ch);
       }
       continue;
@@ -224,7 +271,9 @@ export function stripShellComments(command: string): string {
     if (escaped) {
       out.push(ch);
       escaped = false;
-      atTokenStart = false;
+      // A backslash-newline joins the lines, so the next character starts a fresh
+      // word (see the doc above). Every other escaped character continues one.
+      atWordStart = ch === '\n';
       continue;
     }
     if (ch === '\\' && !inSingle) {
@@ -244,27 +293,27 @@ export function stripShellComments(command: string): string {
     }
     if (ch === "'") {
       inSingle = true;
-      atTokenStart = false;
+      atWordStart = false;
       out.push(ch);
       continue;
     }
     if (ch === '"') {
       inDouble = true;
-      atTokenStart = false;
+      atWordStart = false;
       out.push(ch);
       continue;
     }
-    if (ch === '#' && atTokenStart) {
+    if (ch === '#' && atWordStart) {
+      // No `${#var}` special case: `{` is not a word boundary (see
+      // WORD_BOUNDARY_CHARS), so the `#` of a length operator never arrives here
+      // with `atWordStart` set. Keeping a case for it would only re-introduce the
+      // brace-is-a-boundary assumption this function was just corrected away from.
       inComment = true;
       continue;
     }
-    if (ch === '\n') {
-      out.push(ch);
-      atTokenStart = true;
-      continue;
-    }
     out.push(ch);
-    atTokenStart = /\s/.test(ch);
+    // `\n` is covered by `\s`, so an unquoted newline also starts a fresh word.
+    atWordStart = /\s/.test(ch) || WORD_BOUNDARY_CHARS.has(ch);
   }
   return out.join('');
 }
