@@ -80,6 +80,89 @@ describe('runAgent', () => {
     expect(messages).toHaveLength(0);
   });
 
+  /**
+   * The empty shapes that USED to slip through the guard — measured on a live
+   * gateway that intermittently answers a valid request with nothing.
+   *
+   * The old predicate demanded `finishReason !== undefined`, so the most common
+   * empty response of all escaped it: a stream that ends at the `[DONE]` sentinel
+   * never emits a `finish` event (the client returns on `[DONE]`), leaving the
+   * reason undefined. The loop committed a phantom empty assistant message and
+   * reported `stopReason: 'complete'`; the QQ channel then trimmed that empty
+   * body to nothing and told the user "this turn had nothing to say, the work is
+   * done" — for work that never ran. These cases pin the closure of that hole.
+   */
+  describe('empty completions that carry no finish event', () => {
+    it('retries a stream that ends with NO events at all, instead of committing an empty answer', async () => {
+      const provider = scriptedProvider([
+        [],
+        [{ type: 'text_delta', text: 'real answer' }, { type: 'finish', finishReason: 'stop' }],
+      ]);
+      const messages: AgentMessage[] = [];
+      const events = await collect(runAgent({ provider, messages, rootDir: '.' }));
+
+      expect(events).toContainEqual({ type: 'empty_completion', attempt: 1, maxRetries: 2 });
+      expect(events.at(-1)).toMatchObject({ type: 'done', stopReason: 'complete' });
+      const assistants = messages.filter(
+        (m): m is Extract<AgentMessage, { role: 'assistant' }> => m.role === 'assistant',
+      );
+      expect(assistants).toHaveLength(1);
+      expect(assistants[0]!.content).toBe('real answer');
+    });
+
+    it('retries a usage-only response that carries no text and no finish reason', async () => {
+      const provider = scriptedProvider([
+        [{ type: 'usage', usage: { promptTokens: 10, completionTokens: 0, cachedTokens: 0 } }],
+        [{ type: 'text_delta', text: 'second try' }, { type: 'finish', finishReason: 'stop' }],
+      ]);
+      const messages: AgentMessage[] = [];
+      const events = await collect(runAgent({ provider, messages, rootDir: '.' }));
+
+      expect(events.some((e) => e.type === 'empty_completion')).toBe(true);
+      expect(messages.at(-1)).toMatchObject({ role: 'assistant', content: 'second try' });
+    });
+
+    it('treats a whitespace-only body as empty rather than as an answer', async () => {
+      // "\n\n" is zero words. The channel trimmed it to nothing and reported a
+      // finished turn; the guard must see it the same way the channel does.
+      const provider = scriptedProvider([
+        [{ type: 'text_delta', text: '\n\n' }, { type: 'finish', finishReason: 'stop' }],
+        [{ type: 'text_delta', text: 'real answer' }, { type: 'finish', finishReason: 'stop' }],
+      ]);
+      const messages: AgentMessage[] = [];
+      const events = await collect(runAgent({ provider, messages, rootDir: '.' }));
+
+      expect(events.some((e) => e.type === 'empty_completion')).toBe(true);
+      expect(messages.at(-1)).toMatchObject({ role: 'assistant', content: 'real answer' });
+    });
+
+    it('treats a reply that was entirely a reasoning block as empty', async () => {
+      // The scrubber removes the block, so what remains is nothing. Counting the
+      // pre-scrub bytes as an answer is what let an "answer" reach the channel
+      // that was empty by the only measure that matters: the visible text.
+      const provider = scriptedProvider([
+        [
+          { type: 'text_delta', text: '<thought>plan the reply</thought>\n' },
+          { type: 'finish', finishReason: 'stop' },
+        ],
+        [{ type: 'text_delta', text: 'real answer' }, { type: 'finish', finishReason: 'stop' }],
+      ]);
+      const messages: AgentMessage[] = [];
+      const events = await collect(runAgent({ provider, messages, rootDir: '.' }));
+
+      expect(events.some((e) => e.type === 'empty_completion')).toBe(true);
+      expect(messages.at(-1)).toMatchObject({ role: 'assistant', content: 'real answer' });
+    });
+
+    it('reports an absent finish reason as absent, not as the string "undefined"', async () => {
+      const provider = scriptedProvider([[], []]);
+      const messages: AgentMessage[] = [];
+      await expect(collect(runAgent({ provider, messages, rootDir: '.' }))).rejects.toThrow(
+        /finish_reason: absent/,
+      );
+    });
+  });
+
   it('executes a tool call and feeds the result back in the next turn', async () => {
     const provider = scriptedProvider([
       [
@@ -500,6 +583,12 @@ describe('runAgent parallel tool dispatch', () => {
         { type: 'tool_call_delta', index: 1, id: 'c2', name: 'track', argsDelta: '{}' },
         { type: 'finish', finishReason: 'tool_calls' },
       ],
+      // The terminal turn. It used to be omitted, and the run ended because the
+      // script ran out and produced an empty stream — i.e. the fixture depended on
+      // the very "empty response counts as an answer" behaviour the guard now
+      // rejects (see the empty-completion cases above). A model that calls tools
+      // and then says nothing is a pathology, not a clean end.
+      [{ type: 'text_delta', text: 'done' }, { type: 'finish', finishReason: 'stop' }],
     ]);
     const messages: AgentMessage[] = [];
     const events = await collect(runAgent({ provider, messages, rootDir: '.', tools: [tracker] }));
@@ -537,6 +626,9 @@ describe('runAgent parallel tool dispatch', () => {
         { type: 'tool_call_delta', index: 2, id: 'c3', name: 'safe2', argsDelta: '{}' },
         { type: 'finish', finishReason: 'tool_calls' },
       ],
+      // Same reason as the test above: the terminal turn is explicit, not "the
+      // script ran out".
+      [{ type: 'text_delta', text: 'done' }, { type: 'finish', finishReason: 'stop' }],
     ]);
     const messages: AgentMessage[] = [];
     await collect(runAgent({ provider, messages, rootDir: '.', tools }));

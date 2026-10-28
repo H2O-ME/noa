@@ -182,8 +182,28 @@ export async function* streamCompletion(
       content += tail;
       yield { type: 'text_delta', messageId, text: tail };
     }
+    // A completion that produced nothing the model can be said to have SAID — no
+    // text, no tool calls — is a provider pathology whatever the finish reason
+    // says, and must be retried rather than committed.
+    //
+    // Two corrections live in this predicate, both measured against a live
+    // gateway that intermittently answers an otherwise-valid request with nothing:
+    //
+    //  1. `finishReason !== undefined` used to be REQUIRED, so the most common
+    //     empty shape escaped it entirely: a stream that ends at the `[DONE]`
+    //     sentinel never emits a `finish` event at all (the client treats `[DONE]`
+    //     as the terminator and returns), leaving `finishReason` undefined. The
+    //     loop then committed a phantom empty assistant message and reported
+    //     `stopReason: 'complete'` — the exact defect this retry loop exists to
+    //     prevent, re-entered through the other door. An ABSENT finish reason is
+    //     even more suspicious than a present one, not less.
+    //  2. `content.length === 0` is not what "said nothing" means. A reply of
+    //     `"\n\n"`, or one whose whole body was a `<thought>…</thought>` block
+    //     that the scrubber correctly removed, is zero words and used to count as
+    //     an answer. The channel then trimmed it to nothing and reported a
+    //     completed turn the model never produced.
     const emptyCompletion =
-      content.length === 0 && partialCalls.size === 0 && finishReason !== undefined;
+      content.trim().length === 0 && partialCalls.size === 0;
     if (!emptyCompletion || opts.signal?.aborted) break;
     // Deliberately NOT rolled back: unlike a `reset` (the provider discarding
     // its own in-flight attempt), this attempt completed and was billed — the
@@ -198,14 +218,19 @@ export async function* streamCompletion(
       // (at-least-once delivery).
       requeueUnaccounted(opts, notices);
       throw new Error(
-        `model returned an empty completion ${EMPTY_COMPLETION_MAX_RETRIES + 1} times in a row (finish_reason: ${finishReason}; output likely went entirely to reasoning_content)`,
+        `model returned an empty completion ${EMPTY_COMPLETION_MAX_RETRIES + 1} times in a row `
+          + `(finish_reason: ${finishReason ?? 'absent'}; no text and no tool calls — `
+          + 'the endpoint answered with nothing, or put the whole answer in reasoning_content)',
       );
     }
     yield {
       type: 'empty_completion',
       attempt: emptyRetries,
       maxRetries: EMPTY_COMPLETION_MAX_RETRIES,
-      finishReason: finishReason!,
+      // Absent rather than the string "undefined": the event reports what the
+      // provider said, and "it never said" is a distinct fact a surface may want
+      // to render differently from "it said stop and produced nothing".
+      ...(finishReason !== undefined ? { finishReason } : {}),
     };
   }
   return { interrupted: false, content, finishReason, usage, partialCalls };

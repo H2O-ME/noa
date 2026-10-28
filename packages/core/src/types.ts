@@ -530,11 +530,16 @@ export type AgentEvent =
    */
   | { type: 'llm_retry'; attempt: number; maxRetries: number; error: string; stats: UsageStats }
   /**
-   * A completion with NO text, NO tool calls and a finish reason — a provider
-   * pathology (reasoning-only answer: everything streamed into
-   * reasoning_content, content stayed empty). The loop re-issues the
-   * IDENTICAL request (stable prefix → cache-friendly); this event announces
-   * each re-issue for UI visibility. Exhausted retries throw instead.
+   * A completion that produced nothing the model can be said to have SAID — no
+   * text and no tool calls — which is a provider pathology whatever the finish
+   * reason says (a reasoning-only answer, a bare `[DONE]`, a whitespace-only
+   * body). The loop re-issues the IDENTICAL request (stable prefix →
+   * cache-friendly); this event announces each re-issue for UI visibility.
+   * Exhausted retries throw instead.
+   *
+   * `finishReason` is OPTIONAL because its absence is itself one of the shapes
+   * being reported: a stream terminated by the `[DONE]` sentinel alone never
+   * carries a finish reason (see `emptyCompletion` in `agent/stream.ts`).
    */
-  | { type: 'empty_completion'; attempt: number; maxRetries: number; finishReason: string }
+  | { type: 'empty_completion'; attempt: number; maxRetries: number; finishReason?: string }
   | { type: 'done'; stopReason: 'complete' | 'max_turns' | 'aborted' };
