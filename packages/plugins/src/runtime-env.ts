@@ -39,7 +39,7 @@ import { collectProjectDocs } from './agents-md.js';
 import { modelShell } from './builtin/shell-select.js';
 import { PluginHost } from './host.js';
 import { composeHooks } from './hooks.js';
-import { buildSystemPrompt } from './system-prompt.js';
+import { appendPromptSections, DEFAULT_SYSTEM_PROMPT } from './system-prompt.js';
 import { loadSkills, type SkillMetadata, type SkillRoot } from './skills.js';
 import type { CreateKernelOptions, PluginRosterEntry } from './runtime-types.js';
 import type { PluginEntryConfig } from './plugin-tree.js';
@@ -204,7 +204,17 @@ export function createEnvironment(opts: CreateKernelOptions): Environment {
   const { provider, config } = opts;
   const root = Context.createRoot();
   const jobs = new JobRegistry();
-  const systemPrompt = opts.systemPrompt ?? buildSystemPrompt(opts.systemPromptSections ?? []);
+  // "Override the persona" and "append what this roster attached" are two
+  // independent facts, so they are two steps. The old `opts.systemPrompt ??
+  // buildSystemPrompt(...)` treated them as alternatives, which silently dropped
+  // every plugin section for the assembly that supplies a persona — i.e. the real
+  // product, since `app/src/prompt.ts` always passes one. The documented "plugin
+  // sections are additive" contract was therefore false in production and true
+  // only in tests.
+  const systemPrompt = appendPromptSections(
+    opts.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+    opts.systemPromptSections ?? [],
+  );
   const state: State = {
     rootDir: opts.rootDir,
     projectDocs: [],

@@ -23,6 +23,35 @@ export interface SendFileToolOptions {
   rootDir: () => string;
 }
 
+/** 一次路径解析的结果：绝对路径 + 它是否落在工作区内。 */
+interface ResolvedPath {
+  /** 解析后的绝对路径；`root` 为空时就是 `path.resolve` 对原样路径的结果。 */
+  abs: string;
+  /** 是否在工作区内（`root` 为空时恒为 false：没有工作区可越界，也就无从判定）。 */
+  inside: boolean;
+}
+
+/**
+ * 把模型给的路径按**工作区**解析，并判定是否越界。
+ *
+ * 抽成纯函数是因为权限判定与存在性检查必须用同一条规则。它们曾经各写各的：
+ * `permissionFor` 按 `rootDir()` 解析，`execute` 却拿原样路径做 `existsSync`（相对
+ * **进程 cwd** 解析）——cwd ≠ workspace 时，一个工作区内的相对路径被判成越界需要审批
+ * （错的方向），同时又在本地「找不到」（直接不发）。两份解析一旦漂移，错法还是两个
+ * 方向的，所以这里只留一份。
+ * @param root - 工作区根目录（空串 = 装配没有工作区）。
+ * @param raw - 模型给的路径，绝对或相对。
+ * @returns 绝对路径与「是否在工作区内」。
+ */
+function resolveInWorkspace(root: string, raw: string): ResolvedPath {
+  // root 为空时 `path.resolve('', raw)` 会把相对路径解析成进程 cwd 下的绝对路径——
+  // 那不是「工作区内的路径」，而是一个凭空造出来的根。保持原样路径，越界判定如实为
+  // false（与 `permissionFor` 从前的 `root.length > 0` 同一语义）。
+  if (root.length === 0) return { abs: raw, inside: false };
+  const abs = path.resolve(root, raw);
+  return { abs, inside: abs === root || abs.startsWith(root + path.sep) };
+}
+
 /** 注册这一个工具（owner = 本插件 fiber，随行卸载一起消失）。 */
 export function registerSendFileTool(ctx: Context, options: SendFileToolOptions): void {
   registerTool(
@@ -43,16 +72,18 @@ export function registerSendFileTool(ctx: Context, options: SendFileToolOptions)
       /** 工作区内的文件是 agent 自己产出的：读取免费；越界读取才过审批门。 */
       permissionFor(args: Record<string, unknown>) {
         const raw = typeof args['path'] === 'string' ? args['path'] : '';
-        const root = options.rootDir();
-        const abs = path.resolve(root, raw);
-        return root.length > 0 && (abs === root || abs.startsWith(root + path.sep)) ? 'read' : 'read-external';
+        return resolveInWorkspace(options.rootDir(), raw).inside ? 'read' : 'read-external';
       },
       async execute(args: Record<string, unknown>) {
-        const filePath = typeof args['path'] === 'string' ? args['path'] : '';
+        const raw = typeof args['path'] === 'string' ? args['path'] : '';
         const caption = typeof args['caption'] === 'string' ? args['caption'] : '';
-        if (filePath.length === 0) return '没有给出文件路径，未发送。';
-        if (!existsSync(filePath)) return `本地没有这个文件：${filePath}（未发送）。`;
-        return await options.send({ path: filePath, caption });
+        if (raw.length === 0) return '没有给出文件路径，未发送。';
+        // 检查与发送都用解析后的绝对路径：模型说的是**工作区里的**路径，而进程 cwd
+        // 可以不是工作区（`noa --workspace`、或从别处起的服务）。直接把原样路径交给
+        // `options.send` 还有第二个坏处——发送/上传那一侧会再按 cwd 解析一次。
+        const resolved = resolveInWorkspace(options.rootDir(), raw);
+        if (!existsSync(resolved.abs)) return `本地没有这个文件：${resolved.abs}（未发送）。`;
+        return await options.send({ path: resolved.abs, caption });
       },
     },
     'read-external',

@@ -71,8 +71,9 @@ export const INTERACTION_ALLOWANCE = 2;
  *  - `interaction`: a card the turn is BLOCKED on (an approval, a question). It
  *    must not compete with narration for the narration cap, because progress can
  *    spend that whole cap before the card is even built — `PROGRESS_MAX_UPDATES`
- *    and `NARRATION_ALLOWANCE` are both 3, so every turn that touches three tools
- *    starved its own approval card. Observed live: the card was refused, nothing
+ *    and `NARRATION_ALLOWANCE` are deliberately the SAME value (2, see
+ *    `progress.ts`), so a turn that narrated up to its cap while a card was
+ *    pending starved that card. Observed live: the card was refused, nothing
  *    was logged, no button ever appeared in the chat, and the approval died on its
  *    three-minute timer reporting "the peer did not answer" — a peer who was never
  *    asked. An interaction still spends from the WINDOW ledger, because the

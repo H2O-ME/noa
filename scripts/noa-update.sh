@@ -74,15 +74,30 @@ fi
 
 log "updating ${before:0:7} -> ${target:0:7}"
 
-# --ff-only 而不是 pull 的默认行为：绝不自动合并，也绝不自动丢弃本地改动。
-# 仓库里出现本地改动只可能是有人（或 agent）手动改了部署目录，那种事要看一眼，
-# 不是让定时器半夜把它 reset 掉。
+# 本地有未提交的改动就**不做任何事**，而不是先 ff-only 再在失败时 reset --hard。
+#
+# 原先的写法自相矛盾：注释承诺「绝不自动丢弃本地改动」，失败路径却无条件
+# `git reset --hard`。`merge --ff-only` 只保证「不合并」，不保证「不覆盖」——
+# 与被更新文件无关的本地改动会被原样留下，然后在下一次构建失败时被硬重置掉。
+# 对一棵有人手动改过的部署树，正确动作是看一眼，不是让定时器替人做决定。
+#
+# 排除 .md 与 dist？不。tracked 文件的任何改动都停下来：判据是「这棵树是不是
+# 用户没碰过的」，不是「这次改动会不会被覆盖」——后者要预演一次合并才知道，而
+# 预演失败时同样只能停下。
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  log "WORKING TREE IS DIRTY: leaving it untouched (a rollback could only be done by --hard reset, which would discard these changes)"
+  git status --short --untracked-files=no | head -20
+  exit 1
+fi
+
 if ! git merge --ff-only "origin/$BRANCH"; then
   log "FF-ONLY FAILED: the working tree cannot fast-forward; leaving it untouched"
   git status --short | head -20
   exit 1
 fi
 
+# 到这里为止本地是干净的，所以下面两个 `reset --hard` 只会丢弃「本次 ff-only
+# 刚拿进来的那些提交」——那正是要丢的东西，不会碰到任何人的改动。
 if ! pnpm install --frozen-lockfile; then
   log "pnpm install failed; rolling back to ${before:0:7}"
   git reset --hard --quiet "$before"

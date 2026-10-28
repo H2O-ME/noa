@@ -22,6 +22,15 @@ export interface PtcPluginConfig {
   maxWallMs?: number;
   maxOutputBytes?: number;
   maxOldGenerationSizeMb?: number;
+  /**
+   * 程序跑在哪种容器里。
+   *
+   * `worker`（默认）是进程内的 worker 线程，启动十几毫秒，适合绝大多数短程序。
+   * `child` 是独立进程：能真正 SIGKILL 掉同步死循环、有真内存上限、崩溃完全隔离，
+   * 代价是启动慢几十毫秒，且**忙时预算退化成墙钟**（跨进程无法读到对方的
+   * event-loop utilization，见 `child-runtime.ts`）。
+   */
+  runtime?: 'worker' | 'child';
 }
 
 /**
@@ -37,6 +46,11 @@ export const Config: ConfigSchema<PtcPluginConfig> = objectConfig<PtcPluginConfi
   maxWallMs: { type: 'number' },
   maxOutputBytes: { type: 'number' },
   maxOldGenerationSizeMb: { type: 'number' },
+  // `oneOf` puts the enum at the CONFIG layer, where a typo is refused by name
+  // before any program runs — `resolveCodeRuntimeConfig` still checks it (one
+  // authority at use, for a caller that builds budgets directly), but a
+  // hand-edited row should not be able to activate a row that fails every call.
+  runtime: { type: 'string', oneOf: ['worker', 'child'] },
 });
 
 /** 并行子调用上限的默认值（派发队列自己的默认，不属于 worker 预算）。 */
@@ -66,6 +80,9 @@ export function ptcRuntimeConfig(settings: PtcPluginConfig): PtcRuntimeOutcome {
         ...(settings.maxOldGenerationSizeMb !== undefined
           ? { maxOldGenerationSizeMb: settings.maxOldGenerationSizeMb }
           : {}),
+        // Left undefined when absent, so the runtime's own default (`worker`)
+        // applies in ONE place — `resolveCodeRuntimeConfig`.
+        ...(settings.runtime !== undefined ? { runtime: settings.runtime } : {}),
       }),
     };
   } catch (err) {

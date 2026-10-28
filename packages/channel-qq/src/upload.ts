@@ -21,22 +21,30 @@ export interface UploadPort {
 }
 
 /**
- * 上传一个本地文件，返回发消息用的 `file_info`（单聊专用）。
+ * 上传一个本地文件，返回发消息用的 `file_info`。
+ *
+ * 场景（群/单聊）不是装饰：平台的两套上传接口各自独立，`file_info` 不能跨场景用，
+ * 群文件走 `/v2/groups/{openid}/…`、单聊走 `/v2/users/{openid}/…`。所以这里必须
+ * 知道对端类型，而不是像从前那样一律按单聊打——群里拿 group_openid 打单聊接口，
+ * 必然失败。
  * @param port - 鉴权请求与 fetch 的接缝。
- * @param openid - 单聊对端 openid。
+ * @param kind - 对端场景（`group` / `c2c`），决定用哪一套接口。
+ * @param openid - 该场景下的 openid（群是 group_openid）。
  * @param media - 文件类型（1 图 / 2 视频 / 3 语音 / 4 文件）与本地绝对路径。
  * @returns 限时有效的 `file_info`（过期重传）。
  */
 export async function uploadLocalFile(
   port: UploadPort,
+  kind: 'group' | 'c2c',
   openid: string,
   media: { fileType: 1 | 2 | 3 | 4; path: string },
 ): Promise<string> {
+  const base = kind === 'group' ? `/v2/groups/${openid}` : `/v2/users/${openid}`;
   const data = await readFile(media.path);
   const name = basename(media.path);
   const prepare = (fileType: 1 | 2 | 3 | 4): Promise<unknown> =>
     step('upload_prepare', () =>
-      port.request(`/v2/users/${openid}/upload_prepare`, {
+      port.request(`${base}/upload_prepare`, {
         file_type: fileType,
         file_size: String(data.length),
         file_name: name,
@@ -58,8 +66,8 @@ export async function uploadLocalFile(
   }
   const uploadId = typeof prepared?.upload_id === 'string' ? prepared.upload_id : '';
   if (uploadId.length === 0) throw new Error('qqbot: local upload failed: response carried no upload_id');
-  await uploadParts(port, openid, uploadId, data, prepared?.parts);
-  const merged = await step('files(merge)', () => port.request(`/v2/users/${openid}/files`, {
+  await uploadParts(port, kind, openid, uploadId, data, prepared?.parts);
+  const merged = await step('files(merge)', () => port.request(`${base}/files`, {
     file_type: type,
     upload_id: uploadId,
     srv_send_msg: false,

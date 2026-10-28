@@ -11,7 +11,7 @@
  * and never a product name or a channel fact.
  */
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SYSTEM_PROMPT, buildSystemPrompt } from '../src/system-prompt.js';
+import { DEFAULT_SYSTEM_PROMPT, appendPromptSections, buildSystemPrompt } from '../src/system-prompt.js';
 
 describe('system prompt', () => {
   it('names no product, channel or interface', () => {
@@ -58,5 +58,44 @@ describe('system prompt', () => {
   it('returns the bare persona prompt when no sections carry text', () => {
     expect(buildSystemPrompt([])).toBe(DEFAULT_SYSTEM_PROMPT);
     expect(buildSystemPrompt([{ name: 'Empty', text: '' }])).toBe(DEFAULT_SYSTEM_PROMPT);
+  });
+});
+
+/**
+ * A caller-supplied persona and the roster's sections are INDEPENDENT facts.
+ *
+ * The assembly used to read `opts.systemPrompt ?? buildSystemPrompt(sections)`,
+ * which made them alternatives: every assembly that brought its own voice — i.e.
+ * the real product, since `app/src/prompt.ts` always passes one — silently lost
+ * every plugin section. The documented "sections are additive" contract was true
+ * only for assemblies that supplied no persona, which is the opposite of the one
+ * that ships.
+ */
+describe('appendPromptSections', () => {
+  const persona = '# Noa\nYou are a resident agent reachable from a phone.';
+
+  it('appends the roster sections to a caller-supplied persona', () => {
+    const prompt = appendPromptSections(persona, [
+      { name: 'Plugin: memory', text: 'Notes live in ~/.noa/memory.' },
+    ]);
+    // The product's own voice survives verbatim and stays FIRST — the
+    // byte-stable prefix is what the provider's cache keys on.
+    expect(prompt.startsWith(persona)).toBe(true);
+    expect(prompt).toContain('## Plugin: memory');
+    expect(prompt).toContain('~/.noa/memory');
+  });
+
+  it('returns the persona untouched when there are no sections', () => {
+    expect(appendPromptSections(persona, [])).toBe(persona);
+    expect(appendPromptSections(persona, [{ name: 'Empty', text: '' }])).toBe(persona);
+  });
+
+  it('never lets a section rewrite or reorder the persona', () => {
+    const prompt = appendPromptSections(persona, [
+      { name: 'A', text: 'first' },
+      { name: 'B', text: 'second' },
+    ]);
+    expect(prompt.indexOf(persona)).toBe(0);
+    expect(prompt.indexOf('## A')).toBeLessThan(prompt.indexOf('## B'));
   });
 });

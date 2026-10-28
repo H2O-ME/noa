@@ -52,6 +52,7 @@ import {
 export * from './json.js';
 export * from './sdk.js';
 export * from './code-runtime.js';
+export * from './child-runtime.js';
 export * from './settings.js';
 
 /**

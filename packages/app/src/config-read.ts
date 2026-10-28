@@ -26,11 +26,30 @@ export interface StoredPluginEntry {
  * and this list is exactly what a running process's edit changes. It is what the
  * kernel re-rosters from, so it must be the expanded-on-load shape the config
  * itself gets.
+ *
+ * ## Why a broken document is NOT read as "no rows"
+ *
+ * The caller is a re-roster, and a re-roster that sees zero rows reports "the QQ
+ * row is absent, run `noa init`" — which is the wrong next action for a file
+ * somebody just broke mid-edit, and it sends them to a command that refuses to
+ * run because the file exists. Swallowing the read error is what made a
+ * transient syntax error indistinguishable from an uninstalled channel.
+ *
+ * So: a MISSING file is `[]` (the supported first-run state, and there is nothing
+ * to preserve), and anything else — unparseable JSON, an unreadable file — is
+ * THROWN. A re-roster that cannot read the tree must keep serving the tree it
+ * already has rather than replace it with an invented empty one; the caller
+ * decides that, and it can only decide it if it is told.
  * @param homedir - Override for tests; defaults to the real home.
- * @returns the rows; [] when the file, the `plugins` object or the list is absent.
+ * @returns the rows; [] only when the file (or the list) is absent.
  */
 export async function readPluginEntries(homedir?: string): Promise<StoredPluginEntry[]> {
-  const doc = await readDoc(docFile(homedir)).catch(() => undefined);
+  const doc = await readDoc(docFile(homedir)).catch((err: unknown) => {
+    // Same sentinel `readDoc` uses, and the same one `config-doc.ts` treats as
+    // "empty document": a first run has no config at all.
+    if (err instanceof Error && err.message.startsWith('missing config')) return undefined;
+    throw err;
+  });
   // Deprecated row keys must be gone before the tree validates each row against
   // its plugin's strict schema — this read is what a re-roster rebuilds from.
   if (doc !== undefined) migrateConfigDocument(doc);

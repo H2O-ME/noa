@@ -52,7 +52,11 @@ export interface TurnResult {
  * An approval raised mid-turn is forwarded to QQ (via `approvals`) rather
  * than auto-denied: the peer is right there in the chat window, they can
  * answer. `promptOnce` owns NOTHING else — the subscription is per turn and
- * released at idle, so no listener outlives its round.
+ * released in `finally`, so no listener outlives its round. It used to be
+ * released only on the `idle` event, which meant a `prompt()` that threw (the
+ * session was closed, the log could not be written) left a live listener on the
+ * session forever — one more per failure, each still forwarding approvals and
+ * still resolving into a turn nobody was waiting for any more.
  * @param agent - this peer's session.
  * @param asks - the pending-ask ledger (its fallback settles each on timeout).
  * @param turn - the inbound turn: text plus any images the operator attached.
@@ -70,8 +74,14 @@ export async function promptOnce(
   let reply = '';
   let aborted = false;
   let failure: string | undefined;
+  // 订阅句柄与「这一轮结束」的闸门都提到外层：`idle` 事件只是结束的一种来路，而
+  // `agent.prompt()` 抛错时那条路根本不会走——收尾必须在 `finally` 里做，不能挂在事件上。
+  let unsubscribe: (() => void) | undefined;
+  /** 解除 `finished` 的悬挂；重复调用无害（同一个 promise 只结算一次）。 */
+  let settle: () => void = () => undefined;
   const finished = new Promise<void>((resolve) => {
-    const unsubscribe = agent.subscribe((event: KernelEvent) => {
+    settle = resolve;
+    unsubscribe = agent.subscribe((event: KernelEvent) => {
       if (event.type === 'message' && event.message.role === 'assistant' && event.message.content.trim().length > 0) {
         // Every assistant text is BOTH a narration candidate and the running
         // reply. The relay only narrates a text once something LATER flushes it
@@ -106,13 +116,26 @@ export async function promptOnce(
         asks.settled(event.id);
       }
       if (event.type === 'phase' && event.phase === 'idle') {
-        unsubscribe();
-        resolve();
+        // 先在事件侧退订，让 `idle` 之后的迟到事件不再改这一轮的结果；`finally`
+        // 只是兜底（prompt 抛错时事件侧那句永远走不到）。
+        unsubscribe?.();
+        settle();
       }
     });
   });
-  await agent.prompt(turn.text, turn.images);
-  await finished;
+  try {
+    // 先 await prompt 再等 `finished`：prompt 抛错时 `finished` 永远不会结算，
+    // 所以两件事必须在同一个 try 里，异常照原样上抛（调用方拿到的错误不变）。
+    await agent.prompt(turn.text, turn.images);
+    await finished;
+  } finally {
+    // 无论成功、失败还是被取消，订阅都不许活过这一轮：留下一个监听器就是让会话
+    // 每失败一次多一个仍会转发审批、仍会改写 `reply` 的幽灵。
+    unsubscribe?.();
+    // 也结算掉 `finished`：prompt 抛错时它永远等不到 `idle`，留一个永久 pending 的
+    // promise 在闭包里没有意义（重复结算无害，同一个 promise 只认第一次）。
+    settle();
+  }
   if (failure !== undefined) throw new Error(failure);
   return { reply, ...(aborted ? { aborted: true } : {}) };
 }

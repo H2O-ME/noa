@@ -35,18 +35,22 @@ export async function step<T>(label: string, run: () => Promise<T>): Promise<T> 
  * 一样失败，随后 merge 报 40093006。单片（≤10MiB）完整走通。所以这里不另造兜底：
  * 让平台的错误如实上抛，调用方（`outbox`）回落成纯文本，路径还在。
  * @param port - 鉴权请求与 fetch 的接缝。
- * @param openid - 单聊对端 openid。
+ * @param kind - 对端场景：`upload_part_finish` 与 prepare/merge 同属一套接口，
+ * 群与单聊的路径前缀不同（`/v2/groups/` vs `/v2/users/`）。
+ * @param openid - 该场景下的 openid（群是 group_openid）。
  * @param uploadId - `upload_prepare` 返回的上传任务 id。
  * @param data - 整个文件的字节。
  * @param rawParts - `upload_prepare` 返回的分片列表（未校验的原始 JSON）。
  */
 export async function uploadParts(
   port: UploadPort,
+  kind: 'group' | 'c2c',
   openid: string,
   uploadId: string,
   data: Uint8Array,
   rawParts: unknown,
 ): Promise<void> {
+  const base = kind === 'group' ? `/v2/groups/${openid}` : `/v2/users/${openid}`;
   const parts = Array.isArray(rawParts) ? rawParts : [];
   for (const raw of parts) {
     const part = raw as { index?: unknown; presigned_url?: unknown; block_size?: unknown };
@@ -68,7 +72,7 @@ export async function uploadParts(
       throw new Error(`qqbot: upload part ${index} failed (${res.status})`);
     }
     await step('upload_part_finish', () =>
-      port.request(`/v2/users/${openid}/upload_part_finish`, {
+      port.request(`${base}/upload_part_finish`, {
         upload_id: uploadId,
         part_index: index,
         block_size: String(size),

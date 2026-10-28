@@ -187,15 +187,19 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
           : await api.sendC2CMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } });
       return richSent.map((m) => m.id);
     }
-    // 本地文件（agent 产出的截图等）：分片上传换 file_info 再发，单聊专用。
+    // 本地文件（agent 产出的截图等）：分片上传换 file_info 再发。上传与发送都按对端
+    // 场景分开——群文件的 file_info 只能配 `sendGroupMessage`，单聊同理，两套接口
+    // 互相独立（见 `QqApi.uploadLocal`）。
     if (rich?.localFile !== undefined) {
-      const fileInfo = await api.uploadLocalC2C(openid, { fileType: rich.localFile.fileType, path: rich.localFile.path });
-      const sent = await api.sendC2CMessage(openid, {
-        content,
-        ...(msgId !== undefined ? { msgId } : {}),
-        rich: { fileInfo },
+      const fileInfo = await api.uploadLocal(kind === 'group' ? 'group' : 'c2c', openid, {
+        fileType: rich.localFile.fileType,
+        path: rich.localFile.path,
       });
-      return sent.map((m) => m.id);
+      const richSent =
+        kind === 'group'
+          ? await api.sendGroupMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } })
+          : await api.sendC2CMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } });
+      return richSent.map((m) => m.id);
     }
     const sent =
       kind === 'group'

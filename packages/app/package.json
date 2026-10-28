@@ -17,7 +17,8 @@
   ],
   "scripts": {
     "build": "tsdown",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx src/index.ts"
   },
   "dependencies": {
     "@noa/ai": "workspace:*",

@@ -7,7 +7,7 @@
  * `config` is validated by the channel package's own schema. Nothing in this file
  * knows what those settings mean.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { appHome, userConfigPath } from '@noa/core';
@@ -32,6 +32,12 @@ export const PLACEHOLDER = 'REPLACE_ME';
  * The starter document. Every key it writes is one the product really reads — a
  * commented-out idea would be a key that does nothing, and the strict schema
  * refuses those on purpose.
+ *
+ * The model id is written as the SAME placeholder as the API key, not as a
+ * plausible-looking `your-model-id`: `createProvider` refuses a placeholder by
+ * name, and an id that merely looks real would sail past that check and spend a
+ * request to have a host the operator never configured answer "no such model".
+ * One spelling, one check, one readable refusal.
  * @param workspace - the directory to record as the agent's workspace.
  * @returns the document to write.
  */
@@ -40,7 +46,7 @@ export function starterConfig(workspace: string): Record<string, unknown> {
     provider: {
       baseURL: 'https://api.example.com/v1',
       apiKey: PLACEHOLDER,
-      model: 'your-model-id',
+      model: PLACEHOLDER,
     },
     approval: 'auto',
     workspace,
@@ -71,6 +77,11 @@ export function starterConfig(workspace: string): Record<string, unknown> {
  * Refusing rather than merging is deliberate: this file is the operator's, and a
  * command that silently rewrote parts of it would be indistinguishable from one
  * that lost their edits.
+ *
+ * The write is atomic (same-dir tmp + rename) because a crash halfway through
+ * would otherwise leave a file that EXISTS but does not parse — and that is the
+ * one state `loadConfig` treats as a hard error. A missing file is the supported
+ * first run; a truncated one is a boot that refuses to start.
  * @param workspace - the directory to record as the agent's workspace.
  * @param homedir - Override for tests; defaults to the real home.
  * @returns the path written.
@@ -82,7 +93,9 @@ export async function writeStarterConfig(workspace: string, homedir?: string): P
   }
   const dir = homedir === undefined ? appHome() : appHome(homedir);
   await mkdir(dir, { recursive: true });
-  await writeFile(file, `${JSON.stringify(starterConfig(workspace), null, 2)}\n`, 'utf8');
+  const tmp = `${file}.${String(process.pid)}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(starterConfig(workspace), null, 2)}\n`, 'utf8');
+  await rename(tmp, file);
   return file;
 }
 

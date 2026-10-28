@@ -25,7 +25,7 @@ export interface HttpClientResponse {
 
 export type FetchLike = (
   url: string,
-  // `body` 允许二进制：分片上传要把文件块原样 PUT 到预签名 URL（见 `uploadLocalC2C`）。
+  // `body` 允许二进制：分片上传要把文件块原样 PUT 到预签名 URL（见 `uploadLocal`）。
   init?: { method?: string; headers?: Record<string, string>; body?: string | Uint8Array; signal?: AbortSignal },
 ) => Promise<HttpClientResponse>;
 

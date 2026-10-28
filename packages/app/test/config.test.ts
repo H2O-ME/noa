@@ -230,6 +230,29 @@ describe('healConfigFile', () => {
     expect(await healConfigFile(home)).toEqual([]);
     await expect(readFile(fileOf(home), 'utf8')).rejects.toThrow();
   });
+
+  it('serializes healing behind a queued patch instead of racing it', async () => {
+    // `healConfigFile` used to bypass the per-file write queue that `patchConfig`
+    // serializes on. Both are read-modify-write, so a heal that read the file
+    // before a patch landed would write its healed copy of the PRE-patch document
+    // back over it — silently erasing the patch. They share a file, so they must
+    // share the queue. This pins the ordering: the patch's write is what survives
+    // a heal that was requested at the same moment.
+    const home = await homeWith({
+      provider: { baseURL: 'https://api.example.com/v1', apiKey: 'k', model: 'original' },
+      approval: 'read-only',
+    });
+    const file = fileOf(home);
+    // Kick both off without awaiting the first: the heal must wait its turn.
+    const patch = setDefaultModel('patched', home);
+    const heal = healConfigFile(home);
+    await Promise.allSettled([patch, heal]);
+    const doc = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    // The heal's migration landed…
+    expect(doc['approval']).toBe('auto');
+    // …and it did not resurrect the pre-patch document over the patch's write.
+    expect((doc['provider'] as Record<string, unknown>)['model']).toBe('patched');
+  });
 });
 
 describe('persisting the default model', () => {

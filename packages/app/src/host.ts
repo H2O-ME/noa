@@ -12,7 +12,7 @@
  */
 import os from 'node:os';
 import process from 'node:process';
-import { probeQqBotConnection, runningQqBotChannel } from '@noa/channel-qq';
+import { probeQqBotConnection, qqBotCredentialProblem, runningQqBotChannel } from '@noa/channel-qq';
 import { errMessage, type ChatProvider } from '@noa/core';
 import { bootKernel } from './boot.js';
 import { configPathOf, dataDirOf, CHANNEL_ROW_ID } from './channel-row.js';
@@ -94,18 +94,14 @@ export async function runHost(options: HostOptions = {}): Promise<number> {
     const state = pluginRowState(roster, CHANNEL_ROW_ID);
     const channel = state.kind === 'active' ? runningQqBotChannel() : undefined;
 
-    if (!options.json) {
-      for (const line of bannerLines({
-        version: VERSION,
-        dataDir: dataDirOf(homedir),
-        configPath: configPathOf(homedir),
-        workspace,
-        model: kernel.llm.model,
-        approval: config.approval ?? 'auto',
-      })) {
-        console.log(line);
-      }
-    }
+    printBanner(options.json === true, {
+      version: VERSION,
+      dataDir: dataDirOf(homedir),
+      configPath: configPathOf(homedir),
+      workspace,
+      model: kernel.llm.model,
+      approval: config.approval ?? 'auto',
+    });
     // A failed row never stops the boot; it is a line the operator may need.
     for (const line of failedPluginLines(roster)) console.warn(`警告：${line}`);
 
@@ -131,7 +127,10 @@ export async function runHost(options: HostOptions = {}): Promise<number> {
     // is unsure does the question reach this peer's chat window. `full` never
     // asks. Nothing here pins `never` — that would silence the escalation path
     // the whole design rests on.
-    console.log(CHANNEL_LIVE);
+    //
+    // Gated on `json` for the same reason the banner is: one plain-text line after
+    // the JSON document is enough to break a consumer that parses stdout.
+    if (!options.json) console.log(CHANNEL_LIVE);
 
     await waitForReady(() => channel.running);
     await stayUp(kernel);
@@ -140,6 +139,22 @@ export async function runHost(options: HostOptions = {}): Promise<number> {
     await kernel.dispose();
     throw err;
   }
+}
+
+/**
+ * The startup banner — printed only when stdout is meant for a person.
+ *
+ * `--json` is a promise about the SHAPE of stdout: a consumer parses the stream,
+ * so one plain-text sentence anywhere in it breaks the whole read. Pulled out of
+ * `runHost` because the flag has to be honoured by EVERY human-facing line, and
+ * two call sites deciding that separately is how the banner got gated while the
+ * "channel is live" line did not.
+ * @param json - whether `--json` was requested.
+ * @param info - the facts the banner prints.
+ */
+function printBanner(json: boolean, info: Parameters<typeof bannerLines>[0]): void {
+  if (json) return;
+  for (const line of bannerLines(info)) console.log(line);
 }
 
 /**
@@ -192,8 +207,14 @@ async function reportCheck(
  *
  * The row's `config` is `unknown` to the host (a plugin's settings are its own
  * business), so this reads the two string fields defensively and returns
- * undefined when either is missing — the same "cannot dial" answer the plugin
- * reaches through `qqBotCredentialProblem`.
+ * undefined when either is missing.
+ *
+ * The verdict itself is the CHANNEL's (`qqBotCredentialProblem`), not a local
+ * `trim().length > 0` check: only the channel knows that an UNEXPANDED
+ * `{env:NAME}` means "this deployment has not configured it" rather than "the
+ * operator typed a wrong secret". Asking the same function the plugin asks is
+ * what keeps `--check` from reporting "credentials invalid" — and then spending
+ * a gateway probe — for a row that would never have dialed at all.
  * @param config - the loaded config.
  * @returns the credentials, or undefined when the row has none to dial with.
  */
@@ -204,7 +225,10 @@ function qqCredentials(config: Config): { appId: string; clientSecret: string } 
   const appId = (raw as Record<string, unknown>)['appId'];
   const clientSecret = (raw as Record<string, unknown>)['clientSecret'];
   if (typeof appId !== 'string' || typeof clientSecret !== 'string') return undefined;
-  if (appId.trim().length === 0 || clientSecret.trim().length === 0) return undefined;
+  // `qqBotCredentialProblem` answers "can this be dialed with"; anything but
+  // undefined is the reason it cannot, and the reason is already printed by the
+  // channel's own startup line — here it only has to decide the verdict.
+  if (qqBotCredentialProblem({ appId, clientSecret }) !== undefined) return undefined;
   return { appId, clientSecret };
 }
 
@@ -236,7 +260,15 @@ async function waitForReady(running: () => boolean): Promise<void> {
  * @param kernel - the live kernel.
  */
 async function stayUp(kernel: { dispose(): Promise<void> }): Promise<void> {
+  // Repeat signals must not start a second teardown. `systemd` sends SIGTERM,
+  // waits `TimeoutStopSec`, then SIGKILLs — and an operator at a terminal hits
+  // Ctrl+C twice out of habit. Two concurrent `dispose()` calls would unwind the
+  // container's fibers twice (the second one finding them half-disposed) while
+  // both paths race to `process.exit`. First signal wins; the rest are ignored.
+  let shuttingDown = false;
   const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     void kernel.dispose().finally(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);

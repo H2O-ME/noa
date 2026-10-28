@@ -20,7 +20,7 @@
 
 **策展记忆整块注入，不做每轮检索。** `MEMORY.md`（2000 字符）/ `USER.md`（1200 字符）整块追加到 systemPrompt。每轮按 query 取 top-K 会让缓存前缀每轮失效；上限反过来逼着模型自己精简。
 
-**注入点用 `beforeLlmCall`。** 该 hook 只拿到 `ChatRequest`、没有 session scope——记忆本来就是全局的，内核级闭包状态恰好是对的。否掉「加进 context fragment」的原因很具体：fragment 在会话开启时写死进日志，**恢复会话时会一直带着旧快照**，而 QQ 会话是长期复用的，记忆必须能刷新。哈希 + 文件 stamp 双重守卫，块不变就复用。
+**注入点用 `beforeLlmCall`。** 该 hook 只拿到 `ChatRequest`、没有 session scope——记忆本来就是全局的，内核级闭包状态恰好是对的。否掉「加进 context fragment」的原因很具体：fragment 在会话开启时写死进日志，**恢复会话时会一直带着旧快照**，而 QQ 会话是长期复用的，记忆必须能刷新。块不变就复用，判据是文件 stamp（`mtime:size`）：两个 markdown 是唯一真源，哈希没有增加任何信息——文件没变时 stamp 也不变，文件变了时 stamp 一定变。
 
 **向量客户端由 app 构造并注入。** 插件读不到 core 的 provider 配置（`ChatProvider` 不暴露 apiKey），所以走 `reviewer` 同一条路：`@noa/ai` 的 `createEmbedClient` → `app/src/provider.ts` 的 `createEmbedProvider(config)` → `CreateKernelOptions.embedder` → `runtime-env.ts` 提供成 `embeddingsKey` → 插件 `inject`。凭证不重复配置。
 

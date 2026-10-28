@@ -23,6 +23,7 @@
  */
 import {
   compaction as compactionKey,
+  errMessage,
   sessions as sessionsKey,
   type Plugin,
 } from '@noa/core';
@@ -60,8 +61,23 @@ async function runRoster(env: Environment, opts: CreateKernelOptions): Promise<v
   // from the assembly-time SNAPSHOT instead re-rostered the pre-flip tree, which
   // made every panel switch fail against its own stale answer — in both
   // directions, for every row.
+  //
+  // A read that THROWS keeps the rows already in force instead of re-rostering an
+  // empty tree. The reader refuses to answer "no rows" for a document it could not
+  // parse (see `readPluginEntries`), and the reason it must be tolerated HERE is
+  // the shape of the failure: a config broken by a half-finished hand edit is a
+  // transient, and a re-roster driven by it would tear down every live row (the
+  // channel's socket included) over a syntax error someone is about to fix. The
+  // error is reported, not swallowed — the operator learns the file is broken
+  // without losing the running bot.
   const live = opts.persist?.readPluginEntries;
-  if (live !== undefined) env.state.pluginEntries = await live();
+  if (live !== undefined) {
+    try {
+      env.state.pluginEntries = await live();
+    } catch (err) {
+      env.root.log('warn', `plugin tree not re-read (keeping the current rows): ${errMessage(err)}`);
+    }
+  }
   // Docs + skills are re-read BEFORE the tree: the skills plugin is part of it
   // and the context fragment reads the same list.
   await env.loadWorkspace();

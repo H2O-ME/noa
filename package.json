@@ -11,14 +11,16 @@
     "test": "vitest run",
     "typecheck": "pnpm -r typecheck",
     "lint": "oxlint packages",
-    "dev": "pnpm --filter @noa/app dev",
+    "dev": "tsx packages/app/src/index.ts",
     "start": "node packages/app/dist/index.mjs",
+    "clean": "node scripts/clean-test-temp.mjs",
     "check": "pnpm lint && pnpm typecheck && vitest run --changed"
   },
   "devDependencies": {
     "@types/node": "^26.4.0",
     "oxlint": "^1.80.0",
     "tsdown": "^0.22.14",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11"
   }

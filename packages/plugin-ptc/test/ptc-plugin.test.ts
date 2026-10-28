@@ -225,3 +225,34 @@ describe('run_code bridge', () => {
     expect(preview).toContain('return 1;');
   });
 });
+
+/**
+ * The row's `runtime` setting has to reach the runtime, end to end.
+ *
+ * This is the seam that makes the feature real: an operator writing
+ * `runtime: "child"` in `plugins.entries[].config` must get a child process, and
+ * the tool's own contract (bounding via dispatch, logs, the failure prefix) must
+ * be identical either way — the vessel is not something the model can observe in
+ * the result.
+ */
+describe('run_code vessel selection', () => {
+  it('runs in a child process when the row asks for it, with the same tool contract', async () => {
+    const host = await hostWith([fakeTool('echo')], { runtime: 'child' });
+    const out = await runCodeTool(host).execute(
+      {
+        code: "const r = await tools.echo({ text: 'kid' });\nconsole.log('logged');\nreturn r;",
+        description: 'child vessel',
+      },
+      makeCtx(async () => ({ ok: true, result: 'echo:ok' })),
+    );
+    expect(out).toBe('logged\necho:ok');
+  }, 20_000);
+
+  it('refuses a row whose runtime name is not a vessel, without registering the tool', async () => {
+    // `oneOf` rejects this at the config layer, so the row never activates and
+    // `run_code` is absent — the honest outcome, since a tool that refused every
+    // call would be worse than no tool.
+    const host = await hostWith([fakeTool('echo')], { runtime: 'docker' as unknown as 'child' });
+    expect(host.tools.find((item) => item.name === RUN_CODE_NAME)).toBeUndefined();
+  });
+});

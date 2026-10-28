@@ -41,9 +41,35 @@ export const DEFAULT_SYSTEM_PROMPT = `You are an agent with tools, working in a 
  * `## <name>` headings. Sections are additive — the persona prompt is never
  * modified — so the byte-stable prefix cache survives any combination of
  * registered sections.
+ * @param sections - the plugin-owned sections to append.
+ * @returns the kernel's fallback prompt, with the sections.
  */
 export function buildSystemPrompt(sections: readonly SystemPromptSection[] = []): string {
-  if (sections.length === 0) return DEFAULT_SYSTEM_PROMPT;
+  return appendPromptSections(DEFAULT_SYSTEM_PROMPT, sections);
+}
+
+/**
+ * Append plugin-owned sections to a caller-supplied persona prompt.
+ *
+ * The assembly uses THIS rather than `buildSystemPrompt` whenever it was handed a
+ * `systemPrompt`: a product that brings its own voice (`app/src/prompt.ts`) must
+ * still get the sections, and the old `opts.systemPrompt ?? buildSystemPrompt(...)`
+ * silently dropped them for exactly the assemblies that care most. "Override the
+ * persona" and "append what this roster attached" are two independent facts, so
+ * they are two independent steps here.
+ *
+ * Sections are additive and cannot rewrite the persona: the appended block is the
+ * SAME markdown tail `buildSystemPrompt` produces, so the two entry points cannot
+ * drift apart in shape.
+ * @param persona - the base prompt (a product's own, or the fallback above).
+ * @param sections - the plugin-owned sections to append.
+ * @returns the persona with the rendered sections as its tail.
+ */
+export function appendPromptSections(
+  persona: string,
+  sections: readonly SystemPromptSection[] = [],
+): string {
+  if (sections.length === 0) return persona;
   const body = renderPromptSections(foldPromptSections(sections));
-  return body.length === 0 ? DEFAULT_SYSTEM_PROMPT : `${DEFAULT_SYSTEM_PROMPT}\n\n${body}`;
+  return body.length === 0 ? persona : `${persona}\n\n${body}`;
 }

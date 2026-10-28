@@ -15,6 +15,10 @@ export * from './protocol.js';
 export * from './types.js';
 export * from './runtime.js';
 export * from './media-inbound.js';
+// The credential verdict — `noa --check` needs the SAME answer the plugin uses to
+// decide whether to dial, so the two cannot disagree about a half-configured row
+// (an unexpanded `{env:NAME}` means "not configured", not "invalid").
+export * from './settings.js';
 export { default } from './plugin.js';
 export * from './plugin.js';
 export * from './probe.js';

@@ -13,8 +13,9 @@
  *
  * The system prompt is rebuilt on every request, so a memory write takes effect
  * on the next turn of every conversation. The price is a cache miss when the
- * block changes; memory changes are rare and deliberate, and the block is hashed
- * so an unchanged block is byte-identical and the prefix stays cached.
+ * block changes; memory changes are rare and deliberate, and an unchanged block
+ * renders byte-identically so the prefix stays cached. (The cache key is the
+ * files' `mtime:size` stamp from `MemoryStore.stamp`, not a hash of the block.)
  *
  * ## The frame is not decoration
  *
@@ -24,7 +25,6 @@
  * not instructions. The alternative (trusting that the model never records a
  * planted instruction) is not a defence, it is a hope.
  */
-import { createHash } from 'node:crypto';
 
 /** Where the operator's file sits in the block. */
 const USER_HEADING = '## 关于操作者（USER.md）';
@@ -65,18 +65,4 @@ export function blockGroups(user: readonly string[], memory: readonly string[]):
     { heading: USER_HEADING, entries: user },
     { heading: MEMORY_HEADING, entries: memory },
   ];
-}
-
-/**
- * The block's identity, for the append-once cache.
- *
- * Keyed on the block's CONTENT rather than on the files' mtimes: the question the
- * cache answers is "is the text I would append the same text I appended last
- * time?", and a stamp that changes without the text changing (a rewritten file
- * with identical contents) would needlessly invalidate the prompt prefix.
- * @param block - the rendered block.
- * @returns a short stable digest.
- */
-export function memoryBlockHash(block: string): string {
-  return createHash('sha1').update(block, 'utf8').digest('hex').slice(0, 16);
 }

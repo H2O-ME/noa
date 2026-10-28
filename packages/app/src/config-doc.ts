@@ -160,11 +160,27 @@ function noop(): void {}
  * Two rules this keeps from `applyPatch`: it writes ONLY when the migration
  * actually changed something (a boot must not rewrite a current file, and must
  * never invent one that is absent), and it validates before committing.
+ *
+ * It runs ON THE SAME QUEUE as `patchConfig`. An atomic `tmp + rename` protects a
+ * single write, not a read-modify-write: a heal that read the file before a patch
+ * landed would write its healed copy of the PRE-patch document back over it,
+ * erasing the patch. They share a queue because they share a file.
  * @param homedir - Override for tests; defaults to the real home.
  * @returns the notes for what it rewrote ([] when there was nothing to do).
  */
 export async function healConfigFile(homedir?: string): Promise<readonly string[]> {
   const file = docFile(homedir);
+  const previous = writeQueues.get(file) ?? Promise.resolve();
+  const run = previous.then(
+    () => healNow(file),
+    () => healNow(file),
+  );
+  // Same survival rule as `patchConfig`: one failed heal must not wedge the queue.
+  writeQueues.set(file, run.then(noop, noop));
+  return run;
+}
+
+async function healNow(file: string): Promise<readonly string[]> {
   const doc: unknown = await readDoc(file).catch((err: unknown) => {
     // No file yet: there is nothing to heal, and creating one here would make a
     // read of the config a write.

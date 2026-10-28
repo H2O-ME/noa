@@ -46,6 +46,10 @@ export interface RichSend {
   /**
    * 本地文件（工作区里真实存在的文件）：先走分片上传换 `file_info`，再发 `msg_type 7`。
    * URL 方式要求文件已在公网可访问，而 agent 产出的截图/视频只在本地，只能走这条。
+   *
+   * 上传按对端场景分两套接口（群 `/v2/groups/`、单聊 `/v2/users/`），得到的
+   * `file_info` 不能跨场景使用；场景由知道对端类型的传输层决定（`runtime.ts` 的
+   * `send`），这里只是把「发哪个本地文件」交给它。
    */
   localFile?: { fileType: 1 | 2 | 3 | 4; path: string };
 }

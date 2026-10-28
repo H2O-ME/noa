@@ -18,6 +18,7 @@ import { typeStrippingAvailable } from '@noa/core';
 import nodeModule from 'node:module';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
+import { runCodeInChild } from './child-runtime.js';
 import { jsonByteLength, snapshotJson } from './json.js';
 import type { JsonValue } from './json.js';
 
@@ -73,11 +74,33 @@ export interface CodeRunRequest {
   onLog?: (text: string) => void;
 }
 
+/**
+ * WHERE a program body runs.
+ *
+ * - `worker`: a `node:worker_threads` Worker in this process. Cheap to start
+ *   (~10-20ms) and the default, because most programs are short and correct.
+ * - `child`: a separate OS process. Slower to start, but it is the only mode
+ *   that can guarantee three things a thread cannot: a `SIGKILL` that always
+ *   lands (a thread's `terminate()` needs the event loop to tick, so a pure
+ *   `while(true){}` can outrun it), a REAL memory ceiling (`--max-old-space-size`
+ *   in a child kills the process; in a thread it is a V8 soft limit), and
+ *   complete crash isolation.
+ *
+ * The trade this makes is explicit: a separate process cannot report its own
+ * event-loop utilization to this one, so the `computeMs` busy-time budget
+ * degrades to WALL CLOCK in child mode (see `child-runtime.ts`). Wall clock is
+ * coarser — a program idling on a slow tool call burns it too — which is why
+ * `worker` stays the default.
+ */
+export type CodeRuntimeKind = 'worker' | 'child';
+
 export interface CodeRuntimeConfig {
   computeMs: number;
   maxWallMs: number;
   maxOutputBytes: number;
   maxOldGenerationSizeMb: number;
+  /** Which execution vessel a program gets. See {@link CodeRuntimeKind}. */
+  runtime: CodeRuntimeKind;
 }
 
 export const DEFAULT_CODE_RUNTIME_CONFIG: CodeRuntimeConfig = {
@@ -85,7 +108,14 @@ export const DEFAULT_CODE_RUNTIME_CONFIG: CodeRuntimeConfig = {
   maxWallMs: 600_000,
   maxOutputBytes: 1_048_576,
   maxOldGenerationSizeMb: 512,
+  runtime: 'worker',
 };
+
+/** The numeric budgets — the keys `resolveCodeRuntimeConfig` range-checks. */
+const NUMERIC_BUDGET_KEYS = ['computeMs', 'maxWallMs', 'maxOutputBytes', 'maxOldGenerationSizeMb'] as const;
+
+/** The runtime kinds a row may name. */
+const RUNTIME_KINDS: readonly CodeRuntimeKind[] = ['worker', 'child'];
 
 /** setTimeout clamps delays above this to 1ms — a longer ceiling would time out instantly. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -105,10 +135,19 @@ const stripTypes = (
 /** Merge overrides and validate positivity caps up front — misconfiguration fails loud. */
 export function resolveCodeRuntimeConfig(overrides?: Partial<CodeRuntimeConfig>): CodeRuntimeConfig {
   const merged: CodeRuntimeConfig = { ...DEFAULT_CODE_RUNTIME_CONFIG, ...stripUndefined(overrides) };
-  for (const [key, value] of Object.entries(merged)) {
+  // The numeric budgets first: a bad one is reported by name, and mixing the
+  // two checks in one loop would let a string `runtime` be reported as "must be
+  // a positive number".
+  for (const key of NUMERIC_BUDGET_KEYS) {
+    const value = merged[key];
     if (!Number.isFinite(value) || value <= 0) {
       throw new Error(`code runtime config ${key} must be a positive number, got ${String(value)}`);
     }
+  }
+  if (!RUNTIME_KINDS.includes(merged.runtime)) {
+    throw new Error(
+      `code runtime config runtime must be "worker" or "child", got ${JSON.stringify(String(merged.runtime))}`,
+    );
   }
   if (merged.maxWallMs > MAX_TIMER_DELAY_MS) {
     throw new Error(`code runtime config maxWallMs must be at most ${MAX_TIMER_DELAY_MS} (Node clamps longer setTimeout delays to 1ms)`);
@@ -229,8 +268,8 @@ function validateBindings(bindings: CodeBindingNamespace[]): void {
 }
 
 /**
- * Run one program in a fresh worker. Program outcomes — including a
- * type-strip syntax error, which never spawns a worker — resolve through
+ * Run one program in a fresh vessel. Program outcomes — including a
+ * type-strip syntax error, which never spawns anything — resolve through
  * `result.error`; the promise rejects only on contract misuse (missing
  * runtime, malformed bindings).
  */
@@ -248,10 +287,12 @@ export async function runCode(request: CodeRunRequest, config: CodeRuntimeConfig
     code = stripped.slice(STRIP_WRAP.prefix.length, stripped.length - STRIP_WRAP.suffix.length);
   } catch (error: unknown) {
     // A program that does not survive the type strip (syntax error, non-
-    // erasable syntax like `enum`) is a program failure — no worker spawns.
+    // erasable syntax like `enum`) is a program failure — no vessel spawns.
     return { logs: [], error: { kind: 'exception', message: messageOf(error) } };
   }
-  return await execute(request, code, config);
+  return config.runtime === 'child'
+    ? await runCodeInChild(request, code, config)
+    : await execute(request, code, config);
 }
 
 function execute(request: CodeRunRequest, code: string, config: CodeRuntimeConfig): Promise<CodeRunResult> {

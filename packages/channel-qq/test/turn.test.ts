@@ -111,4 +111,35 @@ describe('promptOnce', () => {
     expect(typeof unsubscribe).toBe('function');
     expect(spy).toHaveBeenCalledTimes(1);
   });
+
+  it('unsubscribes when prompt() throws, so a failed turn leaves no listener behind', async () => {
+    // 真实的抛错来路：会话已关、日志写失败。此时不会有 `idle` 事件，所以「在 idle
+    // 里退订」那条路根本走不到——每失败一次，会话上就多一个仍会转发审批、仍会改写
+    // `reply` 的监听器。这一条钉的是 finally 里的收尾。
+    let subscribed = 0;
+    let unsubscribed = 0;
+    const agent = {
+      subscribe: () => {
+        subscribed += 1;
+        return () => {
+          unsubscribed += 1;
+        };
+      },
+      prompt: () => Promise.reject(new Error('session closed')),
+    } as unknown as AgentSession;
+
+    await expect(promptOnce(agent, new PendingAsks(), { text: '在吗' }, PEER)).rejects.toThrow('session closed');
+    expect(subscribed).toBe(1);
+    expect(unsubscribed).toBe(1);
+  });
+
+  it('does not hang on the idle promise when prompt() throws', async () => {
+    // prompt 抛错时 `finished` 永远等不到 idle。若收尾只是「finally 里退订然后继续
+    // await finished」，这里会挂到测试超时——错误必须照原样上抛，而不是换成一个悬挂。
+    const agent = {
+      subscribe: () => () => undefined,
+      prompt: () => Promise.reject(new Error('log write failed')),
+    } as unknown as AgentSession;
+    await expect(promptOnce(agent, new PendingAsks(), { text: '在吗' }, PEER)).rejects.toThrow('log write failed');
+  });
 });

@@ -257,8 +257,8 @@ export class QqApi {
    *
    * 群聊 `POST /v2/groups/{openid}/files`、单聊 `POST /v2/users/{openid}/files`
    * 两套接口**互相独立**，同一份 file_info 不能跨场景使用——`kind` 由对端类型决定。
-   * URL 方式（平台代下载转存）是唯一支持的入口：本地文件分片上传是另一套协议，
-   * 这条通道没有它的用武之地。
+   * 这条路径只收**公网 URL**（平台代下载转存）；本地文件走另一套四步分片协议，
+   * 见 `uploadLocal`。
    * @param kind - 对端场景。
    * @param media - 文件类型（1 图 / 2 视频 / 3 语音 / 4 文件）与公网可访问地址。
    * @returns 限时有效的 `file_info`（过期重传）。
@@ -274,14 +274,25 @@ export class QqApi {
   }
 
   /**
-   * 上传一个**本地文件**并返回 `file_info`（四步分片上传，单聊专用）。
+   * 上传一个**本地文件**并返回 `file_info`（四步分片上传）。
    *
    * 流程本身在 `upload.ts`：这里只把鉴权请求与 fetch 接缝交出去，本类仍是
-   * 「REST 请求怎么发」的唯一实现。
+   * 「REST 请求怎么发」的唯一实现。`kind` 必须由调用方给出，而不是由本类猜：
+   * 群与单聊是两套独立接口（`/v2/groups/` vs `/v2/users/`），`file_info` 不能
+   * 跨场景使用——旧名 `uploadLocalC2C` 把「单聊专用」写进了名字，于是群里
+   * 调用 `qq_send_file` 时拿 group_openid 打单聊接口，必然失败。
+   * @param kind - 对端场景。
+   * @param openid - 该场景下的 openid（群是 group_openid）。
+   * @param media - 文件类型与本地绝对路径。
    */
-  async uploadLocalC2C(openid: string, media: { fileType: 1 | 2 | 3 | 4; path: string }): Promise<string> {
+  async uploadLocal(
+    kind: 'group' | 'c2c',
+    openid: string,
+    media: { fileType: 1 | 2 | 3 | 4; path: string },
+  ): Promise<string> {
     return await uploadLocalFile(
       { request: (path, body) => this.request(path, body), fetchFn: this.fetchFn, log: this.log },
+      kind,
       openid,
       media,
     );

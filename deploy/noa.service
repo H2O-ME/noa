@@ -9,7 +9,14 @@ Type=simple
 WorkingDirectory=/opt/noa
 # The search key lives here, not in config.json: one file to protect, and the
 # config stays copyable without a credential in it.
-EnvironmentFile=/opt/noa/noa.env
+#
+# The leading `-` is load-bearing: without it a MISSING file makes systemd fail
+# the unit before the process ever starts (`Unable to load environment files`),
+# and the operator gets a unit that will not come up instead of a bot that starts
+# and reports what it cannot reach. The file is optional by design — the operator
+# may keep every key in config.json via `{env:NAME}` and set them in the unit, in
+# a shell profile, or not at all.
+EnvironmentFile=-/opt/noa/noa.env
 Environment=NODE_ENV=production
 ExecStart=/usr/bin/node /opt/noa/packages/app/dist/index.mjs
 # A resident bot that dies must come back — but not in a tight loop, which would

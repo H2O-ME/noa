@@ -76,6 +76,25 @@ pnpm workspace，8 个包，依赖严格单向：
 
 旧配置无需手工改：加载时会把 `read-only` / `auto-edit` 归一成 `auto`，并删掉通道行上已废弃的 `owners` / `maxTier` / `pairingCode`（各产出一条提示，保存一次即顺手修好文件）。
 
+### `run_code` 的执行容器
+
+`@noa/plugin-ptc`（`advanced` 档，默认关）给模型一个 `run_code` 工具：写一段 TypeScript 程序批量调工具，**只有 `console.log` 与顶层 `return` 回到对话**，每个子调用的结果只落一条 log-only 的 `code-dispatch` 审计事件。这一行的 `config` 里 `runtime` 决定程序跑在哪种容器里：
+
+```jsonc
+{ "id": "@noa/plugin-ptc", "enabled": true,
+  "config": { "runtime": "child" } }   // "worker"（默认）| "child"
+```
+
+| | `worker`（默认） | `child` |
+| --- | --- | --- |
+| 启动开销 | 约 10–20ms | 约 50–100ms |
+| 杀同步死循环 | ✗ `terminate()` 要回到事件循环才生效，`while(true){}` 能拖住它 | ✓ `SIGKILL` 由内核执行，一定生效 |
+| 内存上限 | V8 堆软限制 | `--max-old-space-size` + Linux 下按 RSS 轮询 SIGKILL |
+| 崩溃隔离 | 部分（同进程） | 完全（独立进程） |
+| CPU 预算 | `computeMs`：**实测忙时**（event-loop utilization） | 退化成**墙钟**（跨进程读不到对方的 ELU） |
+
+最后一行是真实的取舍，不是等价替换：child 模式下一个**健康但慢**的程序（等一次慢工具调用）也会烧掉预算，所以 `childRuntimeConfig` 把 `computeMs` 抬到 `maxWallMs`，让墙钟上限成为唯一的超时。默认留在 `worker` 就是因为它对绝大多数短程序更准也更便宜。
+
 ## 权限与智能审批
 
 只有两档，`/perm`（或 `/approvals`）切换：
@@ -182,8 +201,10 @@ systemctl enable --now noa.service noa-update.timer
 
 - **更新器装在仓库外面**。`scripts/noa-update.sh` 是分发源，运行副本在 `/usr/local/bin/noa-update`，脚本每次成功更新后会原子地把自己同步过去（写 `.new` 再 `mv`，因为就地覆写一个 bash 正在读的脚本会让它读到半截）。这不是洁癖：更新器要是住在被自己更新的那棵树里，任何一个删掉或移动它的提交都会让定时器永久失能——而唯一能把它恢复回来的东西正是它自己。这条是实测踩出来的，`ExecStart` 指向树内路径时，一次 `git reset` 就能让 unit 变成 `status=203/EXEC`，从此再不恢复。
 - **构建失败绝不重启**。旧 `dist` 还能用，坏构建上线才是真事故。失败时退回上一个已知可用的 commit **并重建它**（否则 `dist` 里会留下半新半旧的产物，下次崩溃重启就会加载一个拼出来的运行时），同时记下那个坏 SHA，免得每 5 分钟重试同一个坏提交。
-- **只用 `--ff-only`**，绝不自动合并、绝不自动丢弃本地改动。部署目录里出现本地改动只可能是有人手动改过，那要看一眼，不是让定时器半夜 `reset` 掉。
+- **只用 `--ff-only`，且工作树脏就整体停下**。这条比「不自动合并」更严：脚本一开始就查 `git status --porcelain --untracked-files=no`，有任何被跟踪文件的本地改动就直接退出并打印它们，**连 ff-only 都不试**。理由是回滚路径：`pnpm install` / `pnpm build` 失败时只能靠 `git reset --hard` 退回旧提交，而这个动作无法只针对「本次刚拿进来的提交」——所以干净树是硬前提。`dist/` 与 `noa.env` 都在 `.gitignore` 里，正常部署下这两个永远不该让树变脏。
 - **`flock` 单实例**。构建可能比定时器周期还长，两个 `git` 同时改一棵树是会出事的。
+
+`deploy/noa.service` 里的 `EnvironmentFile=-/opt/noa/noa.env` 前面那个 `-` 是必需的：没有它，文件不存在会让 systemd 在启动进程之前就判 unit 失败，操作者看到的是「起不来」而不是「起来了但报告哪里没配」。`noa.env` 是可选的——密钥也可以全放在 `config.json` 的 `{env:NAME}` 引用里，由 unit 或 shell profile 提供。
 
 **部署目录不是工作区**。`workspace` 指向仓库**外面**（`/opt/noa-workspace`）：agent 手上有写权限，工作区若落在源码树里，它迟早会写脏一个被跟踪的文件，`--ff-only` 从此每次都失败——自动更新就死了。仓库里的 `noa.env` 也因此不会被 `list_dir` / `search_files` 顺手翻出来。
 
@@ -195,6 +216,7 @@ pnpm typecheck    # 逐包类型检查（改了底层包要先 build）
 pnpm test         # vitest run
 pnpm check        # lint + typecheck + --changed 测试（开发快环）
 pnpm dev          # tsx 直跑 app 源码（免构建调试）
+pnpm clean        # 清理测试留下的临时目录（只动几小时前的，不碰正在跑的）
 ```
 
 TypeScript strict（`noUncheckedIndexedAccess`）、ESM-only；构建 tsdown、测试 vitest、lint oxlint、包管理 pnpm。运行时零第三方依赖（zod 仅用于配置校验）。
