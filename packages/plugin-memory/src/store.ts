@@ -144,6 +144,17 @@ export class MemoryStore {
     },
   ) {}
 
+  /**
+   * Per-file serialization tails for the read-modify-write critical section.
+   * The two markdown files are independent, so each target gets its own chain.
+   * The stored tail is swallowed (always fulfills) so one failed op never poisons
+   * the chain for the writes queued behind it.
+   */
+  private readonly chains: Record<MemoryTarget, Promise<void>> = {
+    memory: Promise.resolve(),
+    user: Promise.resolve(),
+  };
+
   /** The absolute path of one target's file. */
   fileFor(target: MemoryTarget): string {
     return path.join(this.dir, MEMORY_FILES[target]);
@@ -201,7 +212,11 @@ export class MemoryStore {
    * @param content - the entry text, as the model supplied it.
    * @returns the sentence the model reads.
    */
-  async add(target: MemoryTarget, content: string): Promise<MemoryOpResult> {
+  add(target: MemoryTarget, content: string): Promise<MemoryOpResult> {
+    return this.withLock(target, () => this.addLocked(target, content));
+  }
+
+  private async addLocked(target: MemoryTarget, content: string): Promise<MemoryOpResult> {
     const entry = normalizeEntry(content);
     if (entry.length === 0) return { ok: false, message: 'Error: 记忆内容为空。' };
     const entries = await this.load(target);
@@ -233,7 +248,11 @@ export class MemoryStore {
    * @param newText - the replacement entry text.
    * @returns the sentence the model reads.
    */
-  async patch(target: MemoryTarget, oldText: string, newText: string): Promise<MemoryOpResult> {
+  patch(target: MemoryTarget, oldText: string, newText: string): Promise<MemoryOpResult> {
+    return this.withLock(target, () => this.patchLocked(target, oldText, newText));
+  }
+
+  private async patchLocked(target: MemoryTarget, oldText: string, newText: string): Promise<MemoryOpResult> {
     const needle = normalizeEntry(oldText);
     if (needle.length === 0) return { ok: false, message: 'Error: old_text 不能为空。' };
     const replacement = normalizeEntry(newText);
@@ -247,6 +266,19 @@ export class MemoryStore {
       return {
         ok: false,
         message: `Error: 「${needle}」匹配到 ${hits.length} 条，请给一段更唯一的 old_text。`,
+      };
+    }
+    // Refuse to collapse the matched entry into text identical to a DIFFERENT
+    // existing entry. Two identical lines share one content id and make every
+    // future patch/remove ambiguous (unique-substring matches both) and double-count
+    // in recall. The matched entry's own index is excluded so a no-op patch
+    // (replacement equal to its old text) is not a false collision.
+    const matchedIndex = entries.findIndex((entry) => entry.includes(needle));
+    const collides = entries.some((entry, index) => index !== matchedIndex && entry === replacement);
+    if (collides) {
+      return {
+        ok: false,
+        message: `Error: 改完会与另一条已有记忆完全相同（「${replacement}」）。请先精简或换一种表述——两条相同记忆会让以后的修改/删除无法唯一定位。`,
       };
     }
     const next = entries.map((entry) => (entry.includes(needle) ? replacement : entry));
@@ -266,7 +298,11 @@ export class MemoryStore {
    * @param oldText - a substring unique to the entry being deleted.
    * @returns the sentence the model reads.
    */
-  async remove(target: MemoryTarget, oldText: string): Promise<MemoryOpResult> {
+  remove(target: MemoryTarget, oldText: string): Promise<MemoryOpResult> {
+    return this.withLock(target, () => this.removeLocked(target, oldText));
+  }
+
+  private async removeLocked(target: MemoryTarget, oldText: string): Promise<MemoryOpResult> {
     const needle = normalizeEntry(oldText);
     if (needle.length === 0) return { ok: false, message: 'Error: old_text 不能为空。' };
     const entries = await this.load(target);
@@ -301,6 +337,25 @@ export class MemoryStore {
       parts.push(info === undefined ? '-' : `${info.mtimeMs}:${info.size}`);
     }
     return parts.join('|');
+  }
+
+  /**
+   * Run `fn` exclusively for one target. The previous mutating op's write must
+   * have COMMITTED before this op even loads, otherwise two concurrent runs both
+   * read the old version and the later rename silently drops the earlier entry
+   * (lost update across QQ sessions). `atomicWrite` only makes a single write
+   * tear-free; this serializes the whole load→decide→write transaction.
+   */
+  private withLock<T>(target: MemoryTarget, fn: () => Promise<T>): Promise<T> {
+    const previous = this.chains[target];
+    // `then(fn, fn)` runs fn after the prior tail settles in either outcome; the
+    // stored tail below is swallowed, but pass both handlers for robustness.
+    const run = previous.then(fn, fn);
+    this.chains[target] = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /** Write one target's entries atomically (creates the directory if needed). */

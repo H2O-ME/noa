@@ -72,6 +72,13 @@ export interface IndexerOptions {
   readonly sessionsRoot: string;
   /** Non-fatal problems, for the plugin's log. */
   readonly onWarn?: (message: string) => void;
+  /**
+   * Whether past conversation episodes are scanned, embedded and indexed.
+   * Absent = true. `false` is the operator opt-out: no session log bytes are read
+   * for embedding and no episode vectors are written; curated memory notes still
+   * sync and recall over notes keeps working.
+   */
+  readonly indexHistory?: boolean;
 }
 
 /** One ranked search hit. */
@@ -400,8 +407,15 @@ export class MemoryIndexer {
     }
     let budget = this.opts.maxEmbedsPerPass;
     budget -= await this.syncMemoryEntries(budget);
-    if (budget > 0) budget -= await this.syncEpisodes(budget);
-    this.opts.index.evictHistory(this.opts.maxEpisodeChunks);
+    // History (past conversation episodes) is opt-out. With indexHistory=false,
+    // never scan session logs, embed episode text, reconcile episode file cursors
+    // or trim history: the episode half of the index is frozen (and the recall tool
+    // refuses history scopes, so stored episodes are not queried). Curated notes
+    // above are the source of truth and keep syncing regardless.
+    if (this.opts.indexHistory !== false) {
+      if (budget > 0) budget -= await this.syncEpisodes(budget);
+      this.opts.index.evictHistory(this.opts.maxEpisodeChunks);
+    }
     try {
       await this.opts.index.flush();
     } catch (err) {

@@ -23,6 +23,34 @@ beforeEach(async () => {
   store = new MemoryStore(dir, { memory: 200, user: 100 });
 });
 
+describe('concurrent writes (read-modify-write serialization)', () => {
+  it('two parallel adds to the same file both survive (no lost update)', async () => {
+    // Two QQ sessions can run memory ops at once. Each add is load→mutate→write;
+    // without the per-target write chain both load the same version and the later
+    // atomic rename overwrites the earlier entry. The chain serializes the whole
+    // transaction, so both facts must be present after Promise.all resolves.
+    await Promise.all([
+      store.add('memory', '并发事实甲'),
+      store.add('memory', '并发事实乙'),
+    ]);
+    const entries = await store.load('memory');
+    expect(entries).toContain('并发事实甲');
+    expect(entries).toContain('并发事实乙');
+  });
+
+  it('parallel writes to the two independent files land in their own targets', async () => {
+    // user and memory have separate chains; a queued write to one must not block
+    // or cross-contaminate the other file's tail.
+    const results = await Promise.all([
+      store.add('user', '操作者偏好甲'),
+      store.add('memory', '工作记忆乙'),
+    ]);
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(await store.load('user')).toContain('操作者偏好甲');
+    expect(await store.load('memory')).toContain('工作记忆乙');
+  });
+});
+
 describe('normalizeEntry', () => {
   it('collapses multi-line content into one physical line', () => {
     expect(normalizeEntry('第一行\n第二行')).toBe('第一行; 第二行');
@@ -137,6 +165,19 @@ describe('patch / remove', () => {
     const result = await store.patch('memory', 'cn-north', 'x'.repeat(300));
     expect(result.ok).toBe(false);
     expect(result.message).toContain('超过上限');
+  });
+
+  it('refuses a patch that would duplicate another existing entry', async () => {
+    // beforeEach has 甲="部署走 GitHub Actions" and 乙="部署环境在 cn-north".
+    // Patch the unique 甲 line into 乙's exact text: that would create two identical
+    // lines, sharing an id and making later patch/remove match both.
+    const result = await store.patch('memory', 'GitHub Actions', '部署环境在 cn-north');
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('相同');
+    const entries = await store.load('memory');
+    // Nothing was written: 甲 is unchanged and 乙 still appears exactly once.
+    expect(entries).toEqual(['部署走 GitHub Actions', '部署环境在 cn-north']);
+    expect(entries.filter((e) => e === '部署环境在 cn-north')).toHaveLength(1);
   });
 });
 

@@ -202,6 +202,7 @@ export const memoryPlugin: Plugin<MemoryPluginConfig> = {
       maxEpisodeChunks,
       minEpisodeChars,
       minSimilarity,
+      indexHistory,
       sessionsRoot: sessionsRoot(),
       onWarn: (message) => ctx.log('warn', `memory: ${message}`),
     });
