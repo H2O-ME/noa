@@ -366,17 +366,25 @@ export class OpenAICompatClient implements ChatProvider {
           await response.body?.cancel().catch(() => undefined);
         }
       } catch (err) {
+        // The error the shared retry/reset path below classifies. It is the thrown
+        // error itself, except for a stall whose abort reason the runtime dropped.
+        let failure: unknown = err;
         if (isAbortError(err)) {
-          // A plain AbortError is only the user's signal — the idle timer
-          // aborts with a named TimeoutError reason. Some runtimes drop the
-          // reason, so classify by the request signal: if it never fired,
-          // this was the stall timeout and the attempt is retryable.
+          // A plain AbortError is only the user's signal — the idle timer aborts
+          // with a named TimeoutError reason. Some runtimes drop the reason, so
+          // classify by the request signal: if it never fired, this was the stall
+          // timeout, NOT a cancellation, and the attempt is retryable.
           if (req.signal?.aborted) throw abortError();
-          throw new Error('upstream stream stalled (idle timeout)');
+          // Reason dropped: present the stall as the same retryable TimeoutError
+          // shape a reason-preserving runtime produces, then fall through to the
+          // shared retry/reset path instead of throwing straight out of the loop.
+          const stall = new Error('upstream stream stalled (idle timeout)');
+          stall.name = 'TimeoutError';
+          failure = stall;
         }
         if (req.signal?.aborted) throw abortError();
-        lastError = err;
-        if (!isRetryableError(err) || attempt === this.maxRetries) {
+        lastError = failure;
+        if (!isRetryableError(failure) || attempt === this.maxRetries) {
           throw lastError instanceof Error ? lastError : new Error(String(lastError));
         }
         if (yielded) {
@@ -384,10 +392,10 @@ export class OpenAICompatClient implements ChatProvider {
             type: 'reset',
             attempt: attempt + 1,
             maxRetries: this.maxRetries,
-            error: errMessage(err),
+            error: errMessage(failure),
           };
         }
-        const pause = this.pauseBeforeRetry(err, attempt, rateLimitWaits);
+        const pause = this.pauseBeforeRetry(failure, attempt, rateLimitWaits);
         if (pause === undefined) {
           throw lastError instanceof Error ? lastError : new Error(String(lastError));
         }
