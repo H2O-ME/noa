@@ -173,13 +173,23 @@ export const plugin: Plugin<QqBotPluginConfig> = {
       // and who wins when that is spent) are only answerable in one place. See
       // `outbox.ts`.
       notify: (peer, text, rich, kind) => {
+        // Interaction cards block the turn and need a REAL delivery result: send
+        // them through the awaited path so an async REST / rate-limit / expired
+        // window failure settles as "undelivered" (ask-forward clears its timeout
+        // and reports ASK_UNDELIVERED), not a fake "the peer did not answer".
+        if (kind === 'interaction') {
+          return outbox.sendInteraction(peer.peerId, text, rich).then((result) => {
+            if (!result.ok) {
+              ctx.log('warn', `qqbot: interaction not delivered to ${peer.peerId}: ${result.reason ?? 'unknown reason'}`);
+            }
+            return result;
+          });
+        }
         const result = outbox.narrate(peer.peerId, text, rich, kind);
-        // 被拒不再是无声的。线上那次事故里没有任何一行日志指向真正的原因：卡片被额度
-        // 挡下、调用方丢掉返回值，读者只看到「三分钟后按超时拒绝」。交互被拒是 warn
-        // （这一轮正停在它上面），叙述被拒是 debug（额度按设计生效，别淹日志）。
+        // 叙述被拒是 debug（额度按设计生效，别淹日志）；交互的拒绝在上面 await 路径
+        // 统一 warn。线上事故里「卡片被额度挡下、调用方丢掉返回值」曾没有任何日志。
         if (!result.ok) {
-          const line = `qqbot: ${kind ?? 'narration'} not sent to ${peer.peerId}: ${result.reason ?? 'unknown reason'}`;
-          ctx.log(kind === 'interaction' ? 'warn' : 'debug', line);
+          ctx.log('debug', `qqbot: ${kind ?? 'narration'} not sent to ${peer.peerId}: ${result.reason ?? 'unknown reason'}`);
         }
         return result;
       },

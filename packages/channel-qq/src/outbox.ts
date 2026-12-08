@@ -165,20 +165,58 @@ export class QqOutbox {
    * @returns whether it went out. Callers that are BLOCKED on the message must
    * read this — a card nobody received is a run parked on a question never asked.
    */
-  narrate(peerId: string, content: string, rich?: RichSend, kind: NoticeKind = 'narration'): OutboxResult {
+  /**
+   * The synchronous admission half shared by fire-and-forget narration and the
+   * awaited interaction send: resolve the live passive window, the ledger and the
+   * class allowance, then spend that class's counter. A refusal does NOT spend a
+   * counter. Returns the live window on success, or a human-readable refusal.
+   */
+  private admit(peerId: string, kind: NoticeKind): { window: string } | { refusal: string } {
     const window = this.lastMsgIdOf(peerId);
-    if (window === undefined) return { ok: false, reason: 'no live passive-reply window for this peer' };
+    if (window === undefined) return { refusal: 'no live passive-reply window for this peer' };
     const ledger = this.ledgerFor(window, peerId);
     const refusal = this.refuseReason(ledger, kind);
-    if (refusal !== undefined) return { ok: false, reason: refusal };
+    if (refusal !== undefined) return { refusal };
     if (kind === 'interaction') ledger.interaction += 1;
     else ledger.narration += 1;
+    return { window };
+  }
+
+  narrate(peerId: string, content: string, rich?: RichSend, kind: NoticeKind = 'narration'): OutboxResult {
+    const admitted = this.admit(peerId, kind);
+    if ('refusal' in admitted) return { ok: false, reason: admitted.refusal };
+    const { window } = admitted;
     // 即发即忘，而且**发出之后就不再碰它**：没有撤回，所以既不需要记住消息 id，也
     // 不需要世代来分辨「这条是答案之前还是之后落地的」。读者看过的消息就留在那里。
     void this.dispatch(peerId, content, window, rich).catch((err: unknown) => {
       this.log(`qqbot: ${kind} send failed for ${peerId}: ${String(err)}`);
     });
     return { ok: true };
+  }
+
+  /**
+   * Send an interaction card (approval / question) and RESOLVE only once the
+   * platform accepted it, or the send definitively failed.
+   *
+   * Unlike {@link narrate}'s fire-and-forget, the turn is BLOCKED on this card, so
+   * the caller must learn the real delivery outcome: an asynchronous REST error,
+   * rate limit or expired passive window after admission is an UNDELIVERED card,
+   * not a peer timeout. The synchronous admission refusal (no window, allowance
+   * spent) is the same `{ ok:false }` result narrate returns. The interaction
+   * counter is spent at admission either way (a failed platform send still drew
+   * on the window's send budget).
+   */
+  async sendInteraction(peerId: string, content: string, rich?: RichSend): Promise<OutboxResult> {
+    const admitted = this.admit(peerId, 'interaction');
+    if ('refusal' in admitted) return { ok: false, reason: admitted.refusal };
+    const { window } = admitted;
+    try {
+      await this.dispatch(peerId, content, window, rich);
+      return { ok: true };
+    } catch (err) {
+      this.log(`qqbot: interaction send failed for ${peerId}: ${String(err)}`);
+      return { ok: false, reason: `send failed: ${String(err)}` };
+    }
   }
 
   /**

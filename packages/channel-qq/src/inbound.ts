@@ -255,7 +255,22 @@ export class InboundHandler {
     void this.deliver(
       { text: message.content, ...(message.attachments !== undefined ? { attachments: message.attachments } : {}) },
       peer,
-    );
+    ).catch((err: unknown) => {
+      // flushHeld + attachment resolution run BEFORE the serial queue's own
+      // `.catch` (see deliver): an unexpected throw there was a bare unhandled
+      // rejection — Node's default policy can terminate the unattended process —
+      // while the message id was already deduped, so the turn vanished with no
+      // reply and no application log. Log it and give the peer an honest line.
+      this.options.log(`deliver failed for ${peer.peerId}: ${errMessage(err)}`);
+      if (this.closed) return;
+      void sendReply(
+        this.options.reply,
+        this.options.log,
+        peer,
+        { text: '（处理这条消息时出了点问题，请稍后重试）' },
+        'replied',
+      ).catch(() => undefined);
+    });
   };
 
   /**

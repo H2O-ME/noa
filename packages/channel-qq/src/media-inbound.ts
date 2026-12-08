@@ -69,12 +69,22 @@ export async function resolveInboundImages(
       failures.push(`下载失败（${errMessage(err)}）`);
       continue;
     }
-    const admitted = await admitImage(bytes, att.filename, homedir);
-    if (!admitted.ok) {
-      failures.push(describeRefusal(admitted.reason));
-      continue;
+    try {
+      const admitted = await admitImage(bytes, att.filename, homedir);
+      if (!admitted.ok) {
+        failures.push(describeRefusal(admitted.reason));
+        continue;
+      }
+      images.push(admitted.ref);
+    } catch (err) {
+      // admitImage only THROWS on filesystem IO errors (ENOSPC / EACCES / Windows
+      // rename EPERM); empty/oversize/unsupported come back as { ok:false }. The
+      // download above has the same per-item contract: one image failing to store
+      // must record a failure and keep the other attachments, not reject the whole
+      // turn (which the caller's pre-queue stage used to let escape as a bare
+      // unhandled rejection, silently dropping the message).
+      failures.push(`图片保存失败（${errMessage(err)}）`);
     }
-    images.push(admitted.ref);
   }
   return { images, failures };
 }

@@ -363,12 +363,27 @@ export class QqGateway {
     this.stopTimers();
     const beat = (): void => {
       if (!this.isCurrent(gen)) return;
-      this.socket?.send(JSON.stringify({ op: OP.HEARTBEAT, d: this.lastSeq ?? null }));
+      try {
+        this.socket?.send(JSON.stringify({ op: OP.HEARTBEAT, d: this.lastSeq ?? null }));
+      } catch (err) {
+        // Between the generation check and send the socket may already be CLOSING
+        // (ack timeout / remote close). A throw in this timer callback is NOT on the
+        // resume/identify promise chain, so without this it is an uncaught timer
+        // exception. Stop the timers and close; the close handler drives reconnect.
+        this.log(`heartbeat send failed, closing socket: ${err instanceof Error ? err.message : String(err)}`);
+        this.stopTimers();
+        try { this.socket?.close(); } catch { /* socket already gone */ }
+        return;
+      }
       // 一个心跳周期内没收到 op11 就判定连接僵死，主动断开触发重连。
       this.ackDeadline = setTimeout(() => {
         if (!this.isCurrent(gen)) return;
         this.log('heartbeat ack timeout — reconnecting');
-        this.socket?.close();
+        // Clear both timers before closing: the next beat is scheduled for ~the
+        // same instant and would otherwise send on a CLOSING socket. The close
+        // event still drives reconnect, and its stopTimers is idempotent.
+        this.stopTimers();
+        try { this.socket?.close(); } catch { /* already closing */ }
       }, intervalMs);
       this.heartbeatTimer = setTimeout(beat, intervalMs);
     };

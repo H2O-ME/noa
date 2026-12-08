@@ -53,7 +53,7 @@ export type PeerNotifier = (
   text: string,
   rich?: RichSend,
   kind?: NoticeKind,
-) => OutboxResult | undefined;
+) => OutboxResult | undefined | Promise<OutboxResult | undefined>;
 
 /**
  * The kernel's command catalog, as this package sees it.

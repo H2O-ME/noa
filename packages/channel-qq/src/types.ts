@@ -123,7 +123,11 @@ export function parseInbound(t: string, d: unknown): { peer: Peer; message: QqMe
   // connection.
   if (typeof d !== 'object' || d === null || Array.isArray(d)) return undefined;
   const msg = d as QqMessagePayload;
-  if (typeof msg.id !== 'string') return undefined;
+  // An empty/whitespace id is the platform's missing-id shape, not a message:
+  // letting it through would collapse every such frame onto one `isDuplicate('')`
+  // key (second one onward dropped) and record a `msg_id: ''` passive window the
+  // REST send then rejects. Treat it as an unparseable/non-message event.
+  if (typeof msg.id !== 'string' || msg.id.trim().length === 0) return undefined;
   // A message is TEXT or ATTACHMENTS (or both). A picture sent with no caption has
   // `content: ''` — requiring non-empty text here is what silently dropped every
   // image-only message.

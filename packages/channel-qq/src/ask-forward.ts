@@ -15,7 +15,8 @@
  * exactly the defect this shape prevents: an ask that waits forever parks the whole
  * run, and a QQ peer can always walk away mid-task.
  */
-import { oneLineText, type AgentSession } from '@noa/core';
+import { errMessage, oneLineText, type AgentSession } from '@noa/core';
+import type { OutboxResult } from './outbox.js';
 import type { Peer } from './types.js';
 import type { RichSend } from './protocol.js';
 import { questionKeyboard, renderQuestions } from './question-reply.js';
@@ -59,6 +60,8 @@ interface PendingAskSpec {
 export class PendingAsks {
   /** Each peer's UNANSWERED ask timer (the kernel serializes asks per session). */
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Terminal teardown: an in-flight async card send must not arm a fresh timer afterwards. */
+  private disposed = false;
 
   constructor(private readonly notify: PeerNotifier = () => undefined) {}
 
@@ -175,6 +178,7 @@ export class PendingAsks {
    * refactor removes. The peer's own ask is left to the session's teardown.
    */
   dispose(): void {
+    this.disposed = true;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
   }
@@ -197,14 +201,44 @@ export class PendingAsks {
    */
   private ask(id: string, spec: PendingAskSpec): void {
     const pushed = this.notify(spec.peer, spec.text, spec.rich, 'interaction');
-    if (pushed !== undefined && !pushed.ok) {
-      spec.settle('undelivered', pushed.reason);
-      return;
+
+    // The notifier is normally the synchronous admission result (or the no-op/test
+    // double); the production interaction path returns a delivery Promise. Detect
+    // the async shape structurally so the sync refusal stays synchronous (the
+    // existing timer/settle timing and its tests depend on it).
+    const maybeThen = (pushed as { then?: unknown } | undefined)?.then;
+    if (typeof maybeThen !== 'function') {
+      const result = pushed as OutboxResult | undefined;
+      if (result !== undefined && !result.ok) {
+        // Admission refused before any send: the card never went out.
+        spec.settle('undelivered', result.reason);
+        return;
+      }
+    } else {
+      // Async platform delivery. The timeout is armed below as usual, but if the
+      // send FAILS after admission, clear that timer and settle undelivered —
+      // otherwise the full approval/question timeout fires and reports a peer who
+      // was never shown the card. A late timeout after an idempotent kernel settle
+      // is a harmless no-op; a failed send means no peer answer was possible.
+      const delivery = pushed as Promise<OutboxResult | undefined>;
+      void delivery.then((result) => {
+        if (this.disposed) return;
+        if (result !== undefined && !result.ok) {
+          this.settled(id);
+          spec.settle('undelivered', result.reason);
+        }
+      }).catch((err: unknown) => {
+        if (this.disposed) return;
+        this.settled(id);
+        spec.settle('undelivered', `send failed: ${errMessage(err)}`);
+      });
     }
+
     this.timers.set(id, setTimeout(() => {
       this.settled(id);
       spec.settle('timeout');
-      this.notify(spec.peer, spec.timeoutNote);
+      // The timeout note is droppable narration; tolerate a sync or async notifier.
+      void Promise.resolve(this.notify(spec.peer, spec.timeoutNote)).catch(() => undefined);
     }, spec.timeoutMs));
   }
 }
