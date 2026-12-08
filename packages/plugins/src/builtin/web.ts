@@ -232,6 +232,12 @@ function clampChars(requested: number | undefined): number {
 /** 一次 GET，带跳数受限的重定向与逐步的安全校验。 */
 async function fetchOnce(url: string, timeoutMs: number, headers?: Record<string, string>): Promise<{ response: Response; finalUrl: string }> {
   let current = url;
+  // Credentials (SearXNG bearer, TinyFish x-api-key) belong to the CONFIGURED
+  // endpoint's origin. A manual redirect is a fresh fetch: the Fetch standard
+  // strips Authorization on cross-origin automatic redirects, but `redirect:
+  // 'manual'` hands us the hop, so replicate that — an open redirect on the
+  // trusted endpoint must not forward the secret to an attacker-controlled host.
+  const credentialOrigin = originOf(url);
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   try {
@@ -239,11 +245,15 @@ async function fetchOnce(url: string, timeoutMs: number, headers?: Record<string
       if (!isSafeHttpUrl(current)) {
         throw new Error(`refusing to fetch ${current.slice(0, 120)}（只允许公网的 http/https 地址）`);
       }
+      const sameOrigin = credentialOrigin !== undefined && originOf(current) === credentialOrigin;
       const response = await fetch(current, {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: { 'user-agent': 'noa/0.1 (+https://github.com/)', ...headers },
+        headers: {
+          'user-agent': 'noa/0.1 (+https://github.com/)',
+          ...(sameOrigin ? headers : withoutCredentialHeaders(headers)),
+        },
       });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
@@ -259,6 +269,27 @@ async function fetchOnce(url: string, timeoutMs: number, headers?: Record<string
   } finally {
     clearTimeout(timer);
   }
+}
+
+function originOf(value: string): string | undefined {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+const CREDENTIAL_HEADER_KEYS = new Set(['authorization', 'x-api-key', 'cookie', 'proxy-authorization']);
+
+/** Drop secret-bearing request headers for a redirect that leaves the credential origin. */
+function withoutCredentialHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+  if (headers === undefined) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (CREDENTIAL_HEADER_KEYS.has(key.toLowerCase())) continue;
+    out[key] = value;
+  }
+  return out;
 }
 
 /**

@@ -58,7 +58,17 @@ function buildHooks(ctx: Context): AgentHooks {
   return {
     beforeLLMCall: async (req: ChatRequest): Promise<ChatRequest> => {
       const before = req.tools === undefined ? undefined : new Set(req.tools.map((tool) => tool.name));
-      const out = (await ctx.waterfall(beforeLlmCallEvent, req)) ?? req;
+      let out: ChatRequest;
+      try {
+        out = (await ctx.waterfall(beforeLlmCallEvent, req)) ?? req;
+      } catch (err) {
+        // A request-transform hook (goal persistence, prompt sections, ...) threw.
+        // Run the turn on the original request rather than aborting a healthy model
+        // call; the tool-set guard below is a security invariant, not hook error
+        // handling, so it still validates the request that is actually sent.
+        ctx.log('warn', `beforeLLMCall hook failed, using the original request: ${errMessage(err)}`);
+        out = req;
+      }
       assertToolSetUnchanged(before, out);
       return out;
     },
@@ -79,15 +89,29 @@ function buildHooks(ctx: Context): AgentHooks {
       return verdict;
     },
     afterToolResult: async (call: ToolCall, result: string): Promise<string> => {
-      return (await ctx.waterfall(afterToolResultEvent, call, result)) ?? result;
+      try {
+        return (await ctx.waterfall(afterToolResultEvent, call, result)) ?? result;
+      } catch (err) {
+        // Post-execution transforms (memory indexing, listeners) run AFTER the tool
+        // already succeeded. Their failure must not discard the real result or replace
+        // it with an exception that aborts the turn — keep the untransformed text.
+        ctx.log('warn', `afterToolResult hook failed, keeping the tool result: ${errMessage(err)}`);
+        return result;
+      }
     },
     beforeTurnEnd: async (turnCtx: BeforeTurnEndContext): Promise<BeforeTurnEndVerdict | void> => {
       // Serial / first-decisive-wins, mirroring beforeToolCall. The first
       // plugin that returns `{ action: 'steer' }` (or `{ action: 'stop' }`)
       // wins; `undefined` passes to the next listener.
-      const verdict = await ctx.serial(beforeTurnEndEvent, turnCtx);
-      if (verdict === undefined || verdict === null) return;
-      return verdict;
+      try {
+        const verdict = await ctx.serial(beforeTurnEndEvent, turnCtx);
+        if (verdict === undefined || verdict === null) return;
+        return verdict;
+      } catch (err) {
+        // A turn-end steer/stop hook failing must not abort an already-finished turn.
+        ctx.log('warn', `beforeTurnEnd hook failed, ignoring its verdict: ${errMessage(err)}`);
+        return;
+      }
     },
   };
 }

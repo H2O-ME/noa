@@ -23,6 +23,18 @@ function scriptedAsk(answers: AskResult[]): { ask: AskFn; asked: ToolCall[] } {
   return { ask, asked };
 }
 
+describe('compound command detection (always-grant key safety)', () => {
+  it('treats process substitution as compound — <(...) / >(...) embed execution', () => {
+    // `cat <(cat /etc/passwd)` has no `;`, `|`, `&` or `$()`, but the `<(...)`
+    // runs an embedded command as a named file; an always-grant for the outer
+    // program (`cat`) must not also authorize that payload.
+    expect(alwaysScopeWords('cat <(cat /etc/passwd)')).toEqual([]);
+    expect(alwaysScopeWords('tee >(sh)')).toEqual([]);
+    // ordinary bare commands still get a program-prefix grant scope
+    expect(alwaysScopeWords('git status')).toEqual(['git', 'status']);
+  });
+});
+
 describe('PermissionService auto-allow matrix', () => {
   it.each([
     ['auto', 'read', 'allow'],
