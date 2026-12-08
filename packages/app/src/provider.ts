@@ -45,7 +45,13 @@ export async function createProvider(config: Config): Promise<OpenAICompatClient
   // it would spend a request (and a `GET /models` round trip) to be told "401"
   // from a host that is not the operator's endpoint, so the placeholder is named
   // as what it is: an unconfigured endpoint.
-  if (endpoint.apiKey === PLACEHOLDER || endpoint.model === PLACEHOLDER) throw new Error(NO_PROVIDER_MESSAGE);
+  // `model` is optional in the strict schema, so a hand-edited config that drops
+  // the key entirely is `undefined`, which `=== PLACEHOLDER` does not catch — the
+  // client would otherwise send `"model": ""` and surface the endpoint's raw 4xx
+  // instead of the actionable "fill in provider.model" message. Fail loud here.
+  if (endpoint.apiKey === PLACEHOLDER || !endpoint.model || endpoint.model === PLACEHOLDER) {
+    throw new Error(NO_PROVIDER_MESSAGE);
+  }
   const client = new OpenAICompatClient({
     baseURL: endpoint.baseURL,
     apiKey: endpoint.apiKey,

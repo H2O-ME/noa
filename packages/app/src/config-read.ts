@@ -10,6 +10,7 @@
  * lives inside `config` is the owning plugin's business.
  */
 import { docFile, plainMember, readDoc } from './config-doc.js';
+import { expandConfigDocument } from './config-expand.js';
 import { migrateConfigDocument } from './config-migrate.js';
 
 /** One plugin row as stored on disk. */
@@ -53,7 +54,23 @@ export async function readPluginEntries(homedir?: string): Promise<StoredPluginE
   // Deprecated row keys must be gone before the tree validates each row against
   // its plugin's strict schema — this read is what a re-roster rebuilds from.
   if (doc !== undefined) migrateConfigDocument(doc);
-  const entries = plainMember(doc, 'plugins')?.['entries'];
+  // The kernel re-rosters from these rows and must receive the SAME expanded shape
+  // loadConfig gives the boot seed: the on-disk writer deliberately preserves
+  // literal `{env:NAME}` references (see readPluginEntry), and handing a plugin
+  // fiber the raw placeholder makes an already-set secret look like an unresolved
+  // variable. Plugin rows expand LENIENTLY (an unresolved reference stays literal,
+  // and the owning plugin reports it via unresolvedRef); a throw from a core-section
+  // reference is guarded and falls back to the raw document rather than failing the
+  // live re-read (a running process's core refs were resolved at boot).
+  let source: unknown = doc;
+  if (doc !== undefined) {
+    try {
+      source = expandConfigDocument(doc).value;
+    } catch {
+      source = doc;
+    }
+  }
+  const entries = plainMember(source, 'plugins')?.['entries'];
   if (!Array.isArray(entries)) return [];
   const rows: StoredPluginEntry[] = [];
   for (const raw of entries) {

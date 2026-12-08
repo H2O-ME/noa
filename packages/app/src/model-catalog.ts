@@ -66,6 +66,9 @@ export function modelCatalogPort(baseURL: string, options: CatalogOptions = {}):
   const override: ModelCapabilities | undefined = options.inputModalities === undefined
     ? undefined
     : { inputModalities: options.inputModalities };
+  // One "models.dev cannot resolve this id" warning per model per port, not once
+  // per image turn: capabilities() runs on every request that carries a picture.
+  const loggedUnknown = new Set<string>();
   return {
     label: hostOf(baseURL) ?? '当前端点',
     // No metadata source in this product for names or windows: an id renders as
@@ -74,11 +77,20 @@ export function modelCatalogPort(baseURL: string, options: CatalogOptions = {}):
     // for those fields.
     describe: async () => undefined,
     // models.dev alone, overrides deliberately NOT applied — a settings view
-    // needs to show what an untouched field would inherit.
-    automatic: async (model) => capabilitiesFrom(answerFor(options, model)),
+    // needs to show what an untouched field would inherit. The raw view still
+    // logs the unresolvable answer (deduped); it is not the per-turn in-force path.
+    automatic: async (model) => capabilitiesFrom(answerFor(options, model, loggedUnknown, true)),
     // What is in force: the override first, then models.dev, then nothing.
     capabilities: async (model) => {
-      const discovered = capabilitiesFrom(answerFor(options, model));
+      // When the operator has explicitly declared modalities, that override is
+      // the trusted, authoritative adjudication: models.dev's inability to resolve
+      // this gateway alias is neither new nor actionable, and the generic "unknown,
+      // images sent with a path" warning could contradict the override (e.g.
+      // ["text"] withholds images entirely). Only warn on the in-force path when
+      // there is no override, and even then once per model.
+      const discovered = capabilitiesFrom(
+        answerFor(options, model, loggedUnknown, override === undefined),
+      );
       if (override === undefined && discovered === undefined) return undefined;
       return resolveCapabilities(override, discovered);
     },
@@ -95,14 +107,22 @@ export function modelCatalogPort(baseURL: string, options: CatalogOptions = {}):
  * picture it was never given, with no explanation anywhere. The line names the
  * model, so the operator knows to declare its modalities by hand.
  */
-function answerFor(options: CatalogOptions, model: string): ModelsDevAnswer {
+function answerFor(
+  options: CatalogOptions,
+  model: string,
+  dedupe: Set<string>,
+  logUnknown: boolean,
+): ModelsDevAnswer {
   const index = options.modelsDev;
   if (index === undefined) return { kind: 'absent' };
   const answer = index.answer(model);
   if (answer.kind === 'declared') return answer;
-  options.log?.(answer.kind === 'conflict'
-    ? `models.dev 各家对「${model}」的输入模态说法不一致：按「未知」处理，图片照发但会附上路径`
-    : `models.dev 没有「${model}」这一条：输入模态按「未知」处理，图片照发但会附上路径`);
+  if (logUnknown && !dedupe.has(model)) {
+    dedupe.add(model);
+    options.log?.(answer.kind === 'conflict'
+      ? `models.dev 各家对「${model}」的输入模态说法不一致：按「未知」处理，图片照发但会附上路径`
+      : `models.dev 没有「${model}」这一条：输入模态按「未知」处理，图片照发但会附上路径`);
+  }
   return answer;
 }
 

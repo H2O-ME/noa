@@ -68,6 +68,30 @@ describe('modelCatalogPort', () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining('Nobody-Knows-This'));
   });
 
+  it('warns about an unresolvable model at most once across repeated lookups', async () => {
+    const log = vi.fn();
+    const port = modelCatalogPort('https://api.example.com/v1', { modelsDev: indexOf(DOC), log });
+    await port.capabilities('Nobody-Knows-This');
+    await port.capabilities('Nobody-Knows-This');
+    await port.capabilities('Nobody-Knows-This');
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not warn "unknown / images sent as path" when an operator override adjudicates', async () => {
+    // The self-hosted alias case: models.dev is loaded but has no such id, while the
+    // operator explicitly declared modalities. The override is authoritative, so the
+    // per-turn "unknown" warning (which can contradict e.g. ["text"] withholding images)
+    // must not fire.
+    const log = vi.fn();
+    const port = modelCatalogPort('https://api.example.com/v1', {
+      modelsDev: indexOf(DOC),
+      inputModalities: ['text'],
+      log,
+    });
+    await expect(port.capabilities('DeepSeek-V4-Flash')).resolves.toEqual({ inputModalities: ['text'] });
+    expect(log).not.toHaveBeenCalled();
+  });
+
   it('names a conflict as a conflict, not as absence', async () => {
     const conflicting = indexOf({
       a: { models: { 'x-model': { modalities: { input: ['text'] } } } },
