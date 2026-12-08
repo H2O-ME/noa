@@ -22,6 +22,11 @@ import {
 } from './job-types.js';
 import { truncateUtf8Tail } from './utf8.js';
 
+/** How long a settled job's output stays readable after it finishes. Generous: the model reads it in the turn that drains the completion notice, seconds later. */
+const JOB_TERMINAL_RETENTION_MS = 60 * 60_000;
+/** Soft cap on retained job entries; settled entries are evicted oldest-first past it. */
+const JOB_MAX_ENTRIES = 512;
+
 export class JobRegistry {
   private readonly jobs = new Map<string, JobEntry>();
   /** Terminal jobs (completed/failed) awaiting announcement; drainFinished consumes. */
@@ -49,6 +54,7 @@ export class JobRegistry {
 
   /** Register a started job; returns its model-facing snapshot. */
   start(start: JobStart): JobSnapshot {
+    this.sweep(Date.now());
     this.counter += 1;
     const id = `${start.kind}-${this.counter}`;
     const entry: JobEntry = {
@@ -125,6 +131,31 @@ export class JobRegistry {
   }
 
   /**
+   * Lazy garbage collection for settled jobs. The registry is per-process and a
+   * resident bot spawns background bash/subagent jobs for months; without eviction
+   * every terminal entry (and its output/cancel closures) lived until exit. The
+   * completion notices are a SEPARATE queue (`pendingNotices`), so deleting an old
+   * entry does not lose an announcement — the retention window only bounds how long
+   * `jobs output` stays available after settlement, and the model reads that in the
+   * same turn the notice is drained. Entries without `finishedAt` (running/stopping)
+   * are in flight and are never evicted, even past the soft cap.
+   */
+  private sweep(now: number): void {
+    for (const [id, entry] of this.jobs) {
+      if (entry.finishedAt !== undefined && now - entry.finishedAt > JOB_TERMINAL_RETENTION_MS) {
+        this.jobs.delete(id);
+      }
+    }
+    if (this.jobs.size <= JOB_MAX_ENTRIES) return;
+    // Backstop for a burst of recent terminals: drop the oldest settled entries
+    // first. Never evict an in-flight job just to force the cap.
+    for (const [id, entry] of this.jobs) {
+      if (this.jobs.size <= JOB_MAX_ENTRIES) break;
+      if (entry.finishedAt !== undefined) this.jobs.delete(id);
+    }
+  }
+
+  /**
    * Every known job, or only one session's.
    *
    * `sessionId` is optional rather than required so the registry stays usable
@@ -134,6 +165,7 @@ export class JobRegistry {
    * @param sessionId - restrict to the jobs this session owns.
    */
   list(sessionId?: string): JobSnapshot[] {
+    this.sweep(Date.now());
     const all = [...this.jobs.values()].filter((entry) => this.owns(entry, sessionId));
     return all.map(snapshotOf);
   }

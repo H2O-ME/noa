@@ -53,7 +53,18 @@ export const MAX_DENY_REASON_CHARS = 400;
 
 /** Chaining/substitution markers — a command containing them grants whole-command memory only. */
 function isCompoundCommand(command: string): boolean {
-  return /[&;|\n\r]/.test(command) || command.includes('$(') || command.includes('`');
+  return (
+    /[&;|\n\r]/.test(command) ||
+    command.includes('$(') ||
+    command.includes('`') ||
+    // Process substitution runs an embedded command exposed as a named file
+    // (`cat <(secret)` / `tee >(cmd)`) WITHOUT any `;`, `|`, `&`, newline or `$()`.
+    // The outer program alone (`cat`, `tee`, ...) is therefore not a safe grant
+    // key: an always-allow for it would also authorize the payload inside the
+    // substitution. Treat it as compound so only the exact command is remembered.
+    command.includes('<(') ||
+    command.includes('>(')
+  );
 }
 
 /** A leading `NAME=value` token: an environment assignment, not the program. */
