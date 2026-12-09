@@ -26,7 +26,20 @@ export function imagesDir(homedir?: string): string {
   return path.join(cacheRoot(homedir), 'images');
 }
 
-/** The object path for a digest id. */
+/** A stored image id is exactly its content digest: `sha256:<64 hex>`. */
+const IMAGE_ID_RE = /^sha256:[0-9a-f]{64}$/i;
+
+/**
+ * Whether an id read back from a session log is a real content-addressed object
+ * name. Anything else (`../`, an absolute path, a truncated/forged digest) is not
+ * joined into the images directory, so a tampered log cannot drive an out-of-root
+ * read or path disclosure through image projection.
+ */
+export function isSafeImageId(id: unknown): id is string {
+  return typeof id === 'string' && IMAGE_ID_RE.test(id);
+}
+
+/** The object path for a digest id. Callers must have validated the id. */
 function objectPath(id: string, homedir?: string): string {
   return path.join(imagesDir(homedir), id.replace('sha256:', ''));
 }
@@ -47,7 +60,8 @@ function objectPath(id: string, homedir?: string): string {
  * @param homedir - override for tests.
  * @returns the absolute path of the object.
  */
-export function imagePath(ref: ImageAttachmentRef, homedir?: string): string {
+export function imagePath(ref: ImageAttachmentRef, homedir?: string): string | undefined {
+  if (!isSafeImageId(ref.id)) return undefined;
   return objectPath(ref.id, homedir);
 }
 
@@ -117,6 +131,9 @@ export async function readImage(
   ref: ImageAttachmentRef,
   homedir?: string,
 ): Promise<Uint8Array | undefined> {
+  // Refuse a forged/traversal id before any filesystem access (the digest check
+  // below only runs after a successful read, and an out-of-root read must not happen).
+  if (!isSafeImageId(ref.id)) return undefined;
   try {
     const data = await readFile(objectPath(ref.id, homedir));
     // The id is a digest, so verify rather than trust: a truncated or replaced

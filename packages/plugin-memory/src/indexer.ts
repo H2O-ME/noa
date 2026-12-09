@@ -33,6 +33,8 @@
  * stops early, an unreadable log is skipped. A memory system that takes the
  * agent down is worse than one that knows less.
  */
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { errMessage, type EmbeddingClient } from '@noa/core';
 import { scanSessionFile, sessionFilesNewestFirst, type EpisodeChunk } from './episodes.js';
 import { type MemoryStore } from './store.js';
@@ -464,7 +466,28 @@ export class MemoryIndexer {
     const files = await sessionFilesNewestFirst(this.opts.sessionsRoot);
     const live = new Set(files.map((entry) => entry.file));
     for (const known of this.opts.index.filePaths()) {
-      if (!live.has(known)) this.opts.index.forgetFile(known);
+      if (live.has(known)) continue;
+      // Absent from the listing is NOT proof of deletion: listSessionFiles caps at
+      // MAX_SESSION_FILES and swallows readdir errors to []. Confirm the log is
+      // really gone (ENOENT) before forgetting its cursor or dropping its embedded
+      // history chunks — otherwise a transient readdir failure or a truncated
+      // listing would wipe vectors whose source log still exists. Any other stat
+      // error (EACCES, busy handle) also leaves the index untouched.
+      let deleted = false;
+      try {
+        await stat(known);
+      } catch (err) {
+        deleted = (err as NodeJS.ErrnoException).code === 'ENOENT';
+      }
+      if (!deleted) continue;
+      // The log is gone (operator deleted the session): drop its derived history
+      // entries too, so deleted conversation text is not still recallable until
+      // time-based eviction. history sessionId is the log basename (episodes.ts).
+      const sessionId = path.basename(known).replace(/\.jsonl$/, '');
+      this.opts.index.drop(
+        (entry) => entry.scope === 'history' && entry.meta.sessionId === sessionId,
+      );
+      this.opts.index.forgetFile(known);
     }
     let remaining = budget;
     for (const { file } of files) {

@@ -173,8 +173,11 @@ export function imageOmittedText(ref: ImageAttachmentRef, path?: string): string
  * @param path - where its bytes live.
  * @returns the one-line note appended after the user's own words.
  */
-export function imageUnverifiedText(ref: ImageAttachmentRef, path: string): string {
-  return `[image${imageLabel(ref)} is attached above and also saved at ${path}; `
+export function imageUnverifiedText(ref: ImageAttachmentRef, path?: string): string {
+  // path is undefined only for an unreadable/forged id; name the digest instead of
+  // a location rather than printing "saved at undefined" or an escaping path.
+  const location = path ?? `attachment ${shortDigest(ref)}`;
+  return `[image${imageLabel(ref)} is attached above and also saved at ${location}; `
     + 'if you cannot see it, say so plainly instead of guessing at its contents]';
 }
 

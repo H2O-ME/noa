@@ -67,7 +67,12 @@ export async function resolveWorkspaceDir(dir: string, home = appHome()): Promis
   if (real === undefined) throw new Error(`workspace does not exist: ${dir}`);
   const info = await stat(real).catch(() => undefined);
   if (info === undefined || !info.isDirectory()) throw new Error(`not a directory: ${dir}`);
-  if (isInsideNovaHome(real, home)) throw new Error('workspace cannot be inside the nova data directory');
+  // Canonicalize the data-dir side too: when ~/.noa is itself a symlink/junction
+  // (common when moving the data directory off C:), comparing a realpath'd candidate
+  // against an un-realpath'd home yields `..`/cross-drive and the inside-home guard
+  // silently fails open. Both sides must be real paths, like file-io's resolveInRoot.
+  const realHome = await realpath(home).catch(() => home);
+  if (isInsideNovaHome(real, realHome)) throw new Error('workspace cannot be inside the nova data directory');
   return real;
 }
 

@@ -1,6 +1,6 @@
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { newId } from './ids.js';
+import { isSafeSessionId, newId } from './ids.js';
 import { readEvents, upgradeToV2 } from './session/session-log.js';
 import { compactionSurface, applyRewind, findOrphanCompaction } from './session/session-projection.js';
 import type { RunStats } from './kernel/metrics.js';
@@ -182,6 +182,10 @@ export class Session {
   }
 
   static async create(dir: string, id: string = newId('sess')): Promise<Session> {
+    // Fail loud before any mkdir/write: an unsafe id would name a file outside dir
+    // (`../../x.jsonl`) or a spill directory outside the cache root. Callers pass
+    // generated ids; reaching here with a traversal id is a programming error.
+    if (!isSafeSessionId(id)) throw new Error(`unsafe session id: ${JSON.stringify(id)}`);
     await mkdir(dir, { recursive: true });
     const file = path.join(dir, `${id}.jsonl`);
     const createdAt = Date.now();
@@ -198,7 +202,20 @@ export class Session {
     if (findOrphanCompaction(events) !== -1) {
       warnings.push('检测到未完成的压缩（孤儿锁）：该次压缩被丢弃，历史消息保持完整。');
     }
-    return new Session(file, header.id, header.createdAt, events, warnings);
+    // The header id is read from file content, so it is untrusted. A traversal id
+    // (`../../tmp/x`) would otherwise flow into tool-output/compaction spill paths.
+    // Real logs have header.id === the filename basename (both are the generated
+    // id); when the header is unsafe/tampered, fall back to that basename — which is
+    // containment-validated by the session path check and is the on-disk identity —
+    // and only to a fresh in-memory id if even the basename is unusable. Never throw:
+    // a corrupt header must not make the whole session unresumable.
+    let id = header.id;
+    if (!isSafeSessionId(id)) {
+      const fromName = path.basename(file, '.jsonl');
+      id = isSafeSessionId(fromName) ? fromName : newId('sess');
+      warnings.push('会话头部 id 非法或被篡改，已按日志文件名重建会话标识。');
+    }
+    return new Session(file, id, header.createdAt, events, warnings);
   }
 
   /** Current header format version (v1 files report 2 after in-memory upgrade). */

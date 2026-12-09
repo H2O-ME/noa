@@ -98,7 +98,13 @@ fi
 
 # 到这里为止本地是干净的，所以下面两个 `reset --hard` 只会丢弃「本次 ff-only
 # 刚拿进来的那些提交」——那正是要丢的东西，不会碰到任何人的改动。
-if ! pnpm install --frozen-lockfile; then
+# CI=true 让 pnpm 在 node_modules 结构与新 lockfile 不兼容时自动 purge 重建，
+# 而不是停下来等一个 TTY 确认。noa-update 是 systemd oneshot，永远没有 TTY：
+# 依赖一变（esbuild 平台包等），install 就会卡在
+# ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY，被当成本次更新失败，回滚并记成坏
+# SHA，然后每 5 分钟被同一把门跳过——明明只是装依赖却把更新永久卡死。CI 下
+# --frozen-lockfile 的语义不变（本来就不写 lockfile），只是不再等人按回车。
+if ! CI=true pnpm install --frozen-lockfile; then
   log "pnpm install failed; rolling back to ${before:0:7}"
   git reset --hard --quiet "$before"
   echo "$target" >"$BAD_SHA_FILE"
