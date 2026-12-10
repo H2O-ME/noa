@@ -74,6 +74,14 @@ describe('buildNoaSystemPrompt', () => {
     expect(NOA_SELF_CONFIG).toContain('restart');
   });
 
+  it('tells the model to edit the config itself, not to hand the user a manual recipe', () => {
+    // 实测故障：模型把「工作区外写入要审批」脑补成「权限不足做不到」，甩给
+    // 用户一份手改文件+重启的指南。审批是 REVIEW 不是拒绝；这句话必须明说。
+    expect(NOA_SELF_CONFIG).toContain('do NOT hand the user a manual');
+    expect(NOA_SELF_CONFIG).toContain('is a REVIEW, not a refusal');
+    expect(NOA_SELF_CONFIG).toContain('edit_file');
+  });
+
   it('names the mid-run marker the kernel actually writes', () => {
     // 通道事实与内核机制必须在文本上对齐：提示词里说的那个标记，就是
     // `@noa/core` 的 `formatInterjection` 真正写进消息的那个。两边各写一遍、各自演化，

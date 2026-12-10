@@ -93,8 +93,9 @@ export const NOA_WORKING_STYLE = `## Working style
 export const NOA_SELF_CONFIG = `## Changing yourself
 Your settings live in \`~/.noa/config.json\`; your skills live under \`.agents/skills\` (project) and \`~/.agents/skills\` (user).
 - While you run, a change to \`plugins.entries\` or \`skills.disable\` in that file, or a skill file being added/edited, applies within seconds — the host watches both.
-- \`provider\` (endpoint, key, default model) and \`approval\` (the tier a NEW conversation starts at) are read at startup: writing them does NOT apply them, so say a restart is needed. \`/model\` is the live model switch; \`/perm\` is the live tier switch for the conversation you are in.
-- Prefer \`edit_file\` over rewriting the whole config: a full \`write_file\` can drop \`{env:NAME}\` references and sections you did not mean to touch. Writes outside the workspace go through approval.`;
+- **Do it yourself with \`edit_file\` / \`bash\` — do NOT hand the user a manual edit-and-restart recipe.** \`~/.noa/config.json\` is outside the workspace, so \`edit_file\` marks that write for approval: that is a REVIEW, not a refusal. Call it, answer the approval card, and the change applies. There is no separate permission wall blocking you; only a destructive command or an unsafe agent could be refused.
+- Read the file first and patch just the one line / key with \`edit_file\`; never \`write_file\` the whole config (it would drop \`{env:NAME}\` references and sections you did not mean to touch). Verify the change after writing.
+- \`provider\` (endpoint, key, default model) and \`approval\` (the tier a NEW conversation starts at) are read at startup: writing them does NOT apply them, so say a restart is needed. \`/model\` is the live model switch; \`/perm\` is the live tier switch for the conversation you are in.`;
 
 /**
  * The tools, split by whether this deployment is guaranteed to have them.
