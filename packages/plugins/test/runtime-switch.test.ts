@@ -13,12 +13,9 @@
  *  - a name that is in no row is refused rather than written as a dead entry;
  *  - ONE generic enable/disable round-trip through `setPluginEnabled`;
  *  - a DISABLED skill still appears in `allSkills`, for the same reason a plugin
- *    row does — the regression that made the Skill 中心's switch one-way.
- *
- * ONE test here is `.fails`: it is a tripwire for a defect still open in the
- * assembly (a switch writes the file but re-rosters from a stale config
- * snapshot). Its own comment carries the root cause; delete the marker when the
- * snapshot becomes live and the body will pass.
+ *    row does — the regression that made the Skill 中心's switch one-way;
+ *  - `reloadConfig` applies a HAND edit of the same document (the path a watcher
+ *    uses), and keeps the list in force when the file cannot be read.
  *
  * Exactly one round-trip, not one per plugin: there is one field, one writer and
  * one reader, so a second copy would only be a second place to drift.
@@ -66,6 +63,12 @@ async function assemble(opts: {
   kernel: Awaited<ReturnType<typeof createAgentKernel>>;
   /** The document as the persister left it — one record per write. */
   writes: { id: string; enabled: boolean | undefined }[];
+  /** The live document a hand edit mutates directly (no writer call). */
+  document: PluginEntryConfig[];
+  /** The skill disable list as the file holds it. */
+  skillsOff: string[];
+  /** Make the next `skills.disable` live read throw, like a half-written file. */
+  failSkillsRead: (fail: boolean) => void;
 }> {
   const root = await tmp();
   if (opts.skills === true) {
@@ -74,6 +77,7 @@ async function assemble(opts: {
   }
   const writes: { id: string; enabled: boolean | undefined }[] = [];
   const skillsOff: string[] = [];
+  let skillsReadFails = false;
   // The fake persister OWNS a document, exactly as the real one does: the writer
   // patches it and the live reader reads it back. A stub that only recorded the
   // write could not express the contract this file exists to pin — that a flip
@@ -91,6 +95,8 @@ async function assemble(opts: {
     persist: {
       readPluginEntry: (id) => Promise.resolve(document.find((entry) => entry.id === id)),
       readPluginEntries: () => Promise.resolve([...document]),
+      readSkillsDisable: () =>
+        skillsReadFails ? Promise.reject(new Error('broken skills.disable')) : Promise.resolve([...skillsOff]),
       // The durable write, as the operator's config file receives it: the row's
       // `enabled` field, and nothing else.
       setPluginEntry: (id, patch) => {
@@ -109,7 +115,15 @@ async function assemble(opts: {
       },
     },
   });
-  return { kernel, writes };
+  return {
+    kernel,
+    writes,
+    document,
+    skillsOff,
+    failSkillsRead: (fail) => {
+      skillsReadFails = fail;
+    },
+  };
 }
 
 describe('the roster the panel draws', () => {
@@ -229,5 +243,39 @@ describe('skill switches', () => {
     // Still discoverable, so the panel lists it as OFF rather than not at all.
     expect(kernel.allSkills.map((skill) => skill.name).sort()).toEqual(['alpha', 'beta']);
     expect(kernel.disabled.skills).toEqual(['alpha']);
+  });
+});
+
+describe('reloadConfig (a hand edit, no writer call)', () => {
+  it('applies a directly edited plugin row and skills.disable', async () => {
+    const { kernel, document, skillsOff } = await assemble({ skills: true });
+    expect(kernel.skills.map((skill) => skill.name).sort()).toEqual(['alpha', 'beta']);
+    expect(kernel.roster().find((row) => row.name === 'todo')?.enabled).toBe(true);
+
+    // The operator (or the agent with `edit_file`) edits the FILE: no
+    // `setPluginEnabled`, no `setSkillEnabled` — the watcher calls this.
+    document.push({ id: 'todo', enabled: false });
+    skillsOff.push('alpha');
+    await kernel.reloadConfig();
+
+    expect(kernel.roster().find((row) => row.name === 'todo')?.enabled).toBe(false);
+    expect(kernel.host.tools.some((tool) => tool.name === 'todo_write')).toBe(false);
+    expect(kernel.skills.map((skill) => skill.name)).toEqual(['beta']);
+    // Still discoverable — the list is a switch, not a deletion.
+    expect(kernel.allSkills.map((skill) => skill.name).sort()).toEqual(['alpha', 'beta']);
+  });
+
+  it('keeps the skill list in force when the document cannot be read', async () => {
+    const { kernel, skillsOff, failSkillsRead } = await assemble({ skills: true });
+    skillsOff.push('alpha');
+    failSkillsRead(true);
+    await kernel.reloadConfig();
+    // The read threw; the kernel must not treat that as "nothing disabled".
+    expect(kernel.skills.map((skill) => skill.name).sort()).toEqual(['alpha', 'beta']);
+    expect(kernel.disabled.skills).toEqual([]);
+
+    failSkillsRead(false);
+    await kernel.reloadConfig();
+    expect(kernel.skills.map((skill) => skill.name)).toEqual(['beta']);
   });
 });

@@ -19,6 +19,7 @@ import {
   APP_DIR,
   appHome,
   deriveUserQuestions,
+  errMessage,
   sessions as sessionsKey,
   shell as shellKey,
   spill as spillKey,
@@ -191,6 +192,16 @@ export interface Environment {
   /** Rebuild the tool host + roster for the current workspace/mode. */
   reroster(): Promise<void>;
   /**
+   * Re-read the durable config and converge the live tree on it.
+   *
+   * The door a hand edit (or the agent editing its own file) comes through:
+   * `reroster` already re-reads the plugin rows, and this reads the one setting
+   * that lives outside the tree (`skills.disable`) first, so the workspace scan
+   * the roster runs sees the same document. A read that throws keeps what is in
+   * force — a half-written file must not silently switch every skill back on.
+   */
+  reloadConfig(): Promise<void>;
+  /**
    * Every known plugin's row, loaded or not: live rows from the container plus
    * manifest rows for the disabled ones (which leave no fiber).
    */
@@ -286,6 +297,7 @@ export function createEnvironment(opts: CreateKernelOptions): Environment {
     openSession: (sessionOpts) => openSession(env, opts, sessionOpts),
     openCurrent: (sessionOpts) => root.must(sessionsKey).open(sessionOpts),
     reroster: () => reroster(env, opts),
+    reloadConfig: () => reloadConfig(env, opts),
     describePlugins: () => describePlugins(env),
     setPluginEnabled: (name, enabled) => setPluginEnabled(env, name, enabled),
     setSkillEnabled: (name, enabled) => setSkillEnabled(env, name, enabled),
@@ -462,6 +474,31 @@ async function loadWorkspace(env: Environment, maxDocTokens?: number): Promise<S
 }
 
 /**
+ * The hand-edit door: re-read the document, then converge the tree on it.
+ *
+ * Plugin rows are re-read by `reroster` itself (it asks the shell's live reader),
+ * so this only has to read the ONE setting the tree does not carry and then let
+ * the roster do its job. Ordering is load-bearing: `reroster` re-scans the
+ * workspace, and that scan subtracts `skillsDisable`, so the list must be in
+ * force before the roster runs or the reload would apply yesterday's switches.
+ *
+ * A failed read keeps the list in force. The same reasoning as a broken plugin
+ * tree: a file caught mid-write is a transient, and treating it as "no disabled
+ * skills" would turn every skill back on for as long as the syntax error lasts.
+ */
+async function reloadConfig(env: Environment, opts: CreateKernelOptions): Promise<void> {
+  const read = opts.persist?.readSkillsDisable;
+  if (read !== undefined) {
+    try {
+      env.state.skillsDisable = [...(await read())];
+    } catch (err) {
+      env.root.log('warn', `skills.disable 未重读（保留当前名单）：${errMessage(err)}`);
+    }
+  }
+  await env.reroster();
+}
+
+/**
  * The resolved pressure policy, cached per model in force.
  *
  * Resolution is async (the catalog port answers live), but `Environment.
@@ -518,14 +555,17 @@ function pressureKnobs(opts: CreateKernelOptions): PressureKnobs {
  * keeps working. `level` only drives the Skill 中心's project/system grouping,
  * so both roots at a level carry that level's value.
  * @param rootDir - the workspace root.
+ * @param homedir - Override for the user-level roots; defaults to the real home.
+ *   The host passes its own seam so a test's watched roots and the kernel's
+ *   scanned roots are the same four directories.
  * @returns the ordered roots to walk.
  */
-function skillRoots(rootDir: string): SkillRoot[] {
+export function skillRoots(rootDir: string, homedir?: string): SkillRoot[] {
   return [
     { dir: agentsSkillsRoot(rootDir), level: 'project' },
     { dir: path.join(rootDir, APP_DIR, 'skills'), level: 'project' },
-    { dir: agentsSkillsRoot(), level: 'user' },
-    { dir: path.join(appHome(), 'skills'), level: 'user' },
+    { dir: agentsSkillsRoot(homedir), level: 'user' },
+    { dir: path.join(appHome(homedir), 'skills'), level: 'user' },
   ];
 }
 

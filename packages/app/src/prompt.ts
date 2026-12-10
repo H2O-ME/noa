@@ -82,6 +82,21 @@ export const NOA_WORKING_STYLE = `## Working style
 - You run unattended. When you genuinely cannot proceed without a decision only the user can make, ask with \`ask_user_question\` — it reaches their chat and they answer with \`/answer\`. Do not ask for permission you can decide yourself.`;
 
 /**
+ * Changing yourself — the facts, not an invitation.
+ *
+ * Kept apart from the persona for the same reason the stale-name note is: an
+ * operator's `SOUL.md` replaces who you are, not what this deployment can do.
+ * The second half (what does NOT hot-reload) is the part that stops a confident
+ * "已改好" from being false: `provider` is read at boot, so an endpoint change
+ * that was only written is a change that has not happened yet.
+ */
+export const NOA_SELF_CONFIG = `## Changing yourself
+Your settings live in \`~/.noa/config.json\`; your skills live under \`.agents/skills\` (project) and \`~/.agents/skills\` (user).
+- While you run, a change to \`plugins.entries\` or \`skills.disable\` in that file, or a skill file being added/edited, applies within seconds — the host watches both.
+- \`provider\` (endpoint, key, default model) and \`approval\` (the tier a NEW conversation starts at) are read at startup: writing them does NOT apply them, so say a restart is needed. \`/model\` is the live model switch; \`/perm\` is the live tier switch for the conversation you are in.
+- Prefer \`edit_file\` over rewriting the whole config: a full \`write_file\` can drop \`{env:NAME}\` references and sections you did not mean to touch. Writes outside the workspace go through approval.`;
+
+/**
  * The tools, split by whether this deployment is guaranteed to have them.
  *
  * The split is the whole point, and it replaces an earlier version that listed
@@ -158,7 +173,7 @@ export const NOA_SAFETY = `## Safety
  */
 export function buildNoaSystemPrompt(soul?: string): string {
   const identity = soul === undefined || soul.trim().length === 0 ? NOA_IDENTITY : soul.trim();
-  return [identity, NOA_HISTORY_NOTE, QQ_CHANNEL_HINT, NOA_WORKING_STYLE, NOA_TOOLS, NOA_SAFETY].join('\n\n');
+  return [identity, NOA_HISTORY_NOTE, QQ_CHANNEL_HINT, NOA_WORKING_STYLE, NOA_SELF_CONFIG, NOA_TOOLS, NOA_SAFETY].join('\n\n');
 }
 
 /** Where the operator's persona file lives, next to the rest of the data. */

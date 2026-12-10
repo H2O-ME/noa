@@ -14,11 +14,13 @@ import os from 'node:os';
 import process from 'node:process';
 import { probeQqBotConnection, qqBotCredentialProblem, runningQqBotChannel } from '@noa/channel-qq';
 import { errMessage, type ChatProvider } from '@noa/core';
+import { skillRoots, skillsSignature, type Kernel } from '@noa/plugins';
 import { bootKernel } from './boot.js';
 import { configPathOf, dataDirOf, CHANNEL_ROW_ID } from './channel-row.js';
 import { diagnosticText, loadConfigWithDiagnostics, type Config } from './config.js';
-import { healConfigFile } from './config-doc.js';
-import { bannerLines, CHANNEL_LIVE, CONFIG_HEALED, channelRefusal, credentialRefusal } from './copy.js';
+import { docFile, healConfigFile } from './config-doc.js';
+import { fileSignature, watchConfigChanges } from './config-watch.js';
+import { bannerLines, CHANNEL_LIVE, CONFIG_HEALED, CONFIG_RELOADED, channelRefusal, credentialRefusal } from './copy.js';
 import { failedPluginLines, pluginRowState } from './plugin-report.js';
 import { VERSION } from './version.js';
 
@@ -132,8 +134,12 @@ export async function runHost(options: HostOptions = {}): Promise<number> {
     // the JSON document is enough to break a consumer that parses stdout.
     if (!options.json) console.log(CHANNEL_LIVE);
 
+    // The hand-edit door: from here on, a change to the config document or to a
+    // skill file converges the live kernel without a restart. Started before the
+    // READY wait so an edit during that window is not lost.
+    const stopWatch = await startConfigWatch(kernel, workspace, homedir, options.json === true);
     await waitForReady(() => channel.running);
-    await stayUp(kernel);
+    await stayUp(kernel, stopWatch);
     return 0;
   } catch (err) {
     await kernel.dispose();
@@ -246,11 +252,61 @@ async function waitForReady(running: () => boolean): Promise<void> {
 }
 
 /**
+ * Follow the two things a live reload can change: the config document and the
+ * skill files the index is built from.
+ *
+ * The config half is a signature of the FILE, not of the parsed document: the
+ * kernel re-reads the document itself (`reloadConfig`), and a signature that
+ * parsed it here would make this module a second, divergent reader.
+ *
+ * A missing config file is `undefined` — no signal. That is the one dangerous
+ * transition to get wrong: the plugin reader treats a missing document as "no
+ * rows", so a watcher that reported the deletion would tear down the running
+ * channel over an editor's temp-file rename.
+ * @param kernel - the live kernel.
+ * @param workspace - the root the skill roots are resolved against.
+ * @param homedir - the host's home seam.
+ * @param quiet - suppress the human line (`--json` owns stdout).
+ * @returns the stop function for shutdown.
+ */
+async function startConfigWatch(
+  kernel: Kernel,
+  workspace: string,
+  homedir: string | undefined,
+  quiet: boolean,
+): Promise<() => void> {
+  const configFile = docFile(homedir);
+  const watcher = await watchConfigChanges({
+    signature: async () => {
+      const config = await fileSignature(configFile);
+      if (config === undefined) return undefined;
+      return `${config}|${await skillsSignature(skillRoots(workspace, homedir))}`;
+    },
+    onChange: async () => {
+      await kernel.reloadConfig();
+      // The row can be switched off (or its credentials removed) by the very
+      // edit that triggered this reload. The process stays resident by design —
+      // it is the operator's to stop — but a silent bot with no socket is the
+      // failure mode this line exists to prevent.
+      if (runningQqBotChannel() === undefined) {
+        console.warn('警告：QQ 通道已停止（配置里这一行被关闭，或凭据被移除）。改回后会自动重连；Ctrl+C 退出。');
+      } else if (!quiet) {
+        console.log(CONFIG_RELOADED);
+      }
+    },
+    onError: (err) => console.warn(`警告：配置热更新失败（保留当前运行态）：${errMessage(err)}`),
+  });
+  return () => watcher.stop();
+}
+
+/**
  * Stay resident until a signal arrives.
  *
  * Shutdown goes through the kernel's own teardown: disposing the container
  * unwinds the plugin fibers, and the channel closes its socket on the way out —
- * no second stop() path that could drift from that one.
+ * no second stop() path that could drift from that one. The watcher is stopped
+ * first: a reload landing on a half-disposed container would be a second teardown
+ * path, which is exactly what this ordering avoids.
  *
  * The interval is load-bearing, not decoration. A pending promise does NOT hold
  * Node's event loop open, and neither do signal listeners: with nothing else
@@ -258,8 +314,9 @@ async function waitForReady(running: () => boolean): Promise<void> {
  * drained and the process exited 0, so a resident bot vanished with a clean exit
  * code and no bot behind it. A live timer handle is what makes "resident" true.
  * @param kernel - the live kernel.
+ * @param onShutdown - stop anything that would otherwise outlive the kernel.
  */
-async function stayUp(kernel: { dispose(): Promise<void> }): Promise<void> {
+async function stayUp(kernel: { dispose(): Promise<void> }, onShutdown?: () => void): Promise<void> {
   // Repeat signals must not start a second teardown. `systemd` sends SIGTERM,
   // waits `TimeoutStopSec`, then SIGKILLs — and an operator at a terminal hits
   // Ctrl+C twice out of habit. Two concurrent `dispose()` calls would unwind the
@@ -269,6 +326,7 @@ async function stayUp(kernel: { dispose(): Promise<void> }): Promise<void> {
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    onShutdown?.();
     void kernel.dispose().finally(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);

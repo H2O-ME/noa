@@ -104,6 +104,19 @@ export interface Kernel {
    */
   setPluginEnabled(id: string, enabled: boolean): Promise<readonly string[]>;
   /**
+   * Re-read the durable config and converge the live kernel on it.
+   *
+   * The door a HAND edit comes through — the operator's `vim`, or the agent
+   * editing its own `~/.noa/config.json` with `edit_file`. Plugin rows and
+   * `skills.disable` apply here; the provider section (`baseURL`, `apiKey`,
+   * default model) does not, because the client was built at boot — `/model` is
+   * the live switch for the model, and an endpoint change is a restart.
+   *
+   * Cheap enough to call on a file change: `reroster` diffs each row by identity
+   * and config, so unchanged rows keep their fibers.
+   */
+  reloadConfig(): Promise<void>;
+  /**
    * Flip one skill's switch: rewrites the durable `skills.disable` list and
    * reloads the skill index in place. Returns the names now disabled. Throws
    * for unknown skill names.

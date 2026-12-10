@@ -228,6 +228,15 @@ export interface CreateKernelOptions {
      * the writer deliberately preserved on disk.
      */
     readPluginEntries?(): Promise<readonly PluginEntryConfig[]>;
+    /**
+     * The skill disable list as stored, for a live re-read (`Kernel.reloadConfig`).
+     *
+     * The skill list is not part of the plugin tree, so a hand edit of
+     * `skills.disable` would otherwise sit in the file until the next start while
+     * the plugin rows around it applied — half a reload is worse than none, since
+     * the operator cannot tell which half took.
+     */
+    readSkillsDisable?(): Promise<readonly string[]>;
     /** Upsert one row of the durable plugin tree (fields merged, not replaced). */
     setPluginEntry(id: string, patch: { enabled?: boolean; config?: unknown }): Promise<void>;
     /** Rewrite `skills.disable`; returns the list now in force. */

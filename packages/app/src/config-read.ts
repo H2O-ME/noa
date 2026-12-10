@@ -85,3 +85,25 @@ export async function readPluginEntries(homedir?: string): Promise<StoredPluginE
   }
   return rows;
 }
+
+/**
+ * The skill disable list as stored (`skills.disable`).
+ *
+ * Read live for the same reason the plugin rows are: a running kernel re-reads
+ * the document on a file change, and a boot-time copy would make a hand edit of
+ * this one field the half of the config that silently did nothing. A missing
+ * file is `[]` (first run); anything unreadable or unparseable is THROWN so the
+ * caller can keep the list already in force instead of enabling everything.
+ * @param homedir - Override for tests; defaults to the real home.
+ * @returns the disabled skill names, in file order.
+ */
+export async function readSkillsDisable(homedir?: string): Promise<readonly string[]> {
+  const doc = await readDoc(docFile(homedir)).catch((err: unknown) => {
+    if (err instanceof Error && err.message.startsWith('missing config')) return undefined;
+    throw err;
+  });
+  if (doc === undefined) return [];
+  const disable = plainMember(doc, 'skills')?.['disable'];
+  if (!Array.isArray(disable)) return [];
+  return disable.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
+}

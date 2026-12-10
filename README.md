@@ -77,6 +77,16 @@ pnpm workspace，9 个包，依赖严格单向：
 
 旧配置无需手工改：加载时会把 `read-only` / `auto-edit` 归一成 `auto`，并删掉通道行上已废弃的 `owners` / `maxTier` / `pairingCode`（各产出一条提示，保存一次即顺手修好文件）。
 
+### 热更新（运行中改配置 / 加技能）
+
+常驻进程每 2 秒比对一次配置文档与技能文件的签名（mtime / ctime / size），文件稳定 250ms 后收敛一次。写坏了就**保留当前运行态**并打一行警告，不会把正在跑的通道拆掉；配置文件被删除/改名也不当作信号（否则一次编辑器临时文件重命名就会拆掉整棵树）。生效范围：
+
+- **立即生效**：`plugins.entries` 的增删 / 开关 / 行内 `config`（含 QQ 凭据轮换——通道按新行重建）、`skills.disable`、技能文件的新增 / 修改 / 删除（`<workspace>/.agents/skills`、`<workspace>/.noa/skills`、`~/.agents/skills`、`~/.noa/skills`）。
+- **需重启**：`provider` 段（`baseURL` / `apiKey` / 默认 `model`）与 `approval`（**新会话**的起始档位）——都在启动时读，写进文件不等于已生效。模型用 `/model` 即时切换（`/model default` 写回文件供下次启动）；当前会话的审批档位用 `/perm` 即时切换。
+- **本来就是运行中切换**：`/perm`（审批档位）；插件自己的设置保存（走 `plugin-config` 服务，写入即重排插件树）。
+
+模型自己也能改这些：`edit_file` 写 `~/.noa/config.json` 或技能文件（工作区外走审批），走的正是同一条热更新路径。系统提示词里写明了边界，避免它把「写进去了」报成「已生效」。
+
 ### `run_code` 的执行容器
 
 `@noa/plugin-ptc`（`advanced` 档，默认关）给模型一个 `run_code` 工具：写一段 TypeScript 程序批量调工具，**只有 `console.log` 与顶层 `return` 回到对话**，每个子调用的结果只落一条 log-only 的 `code-dispatch` 审计事件。这一行的 `config` 里 `runtime` 决定程序跑在哪种容器里：

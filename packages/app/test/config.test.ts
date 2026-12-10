@@ -8,6 +8,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfigWithDiagnostics } from '../src/config.js';
 import { healConfigFile } from '../src/config-doc.js';
+import { readSkillsDisable } from '../src/config-read.js';
 import { modelDefaultsPort, readDefaultModel, setDefaultModel } from '../src/config-write.js';
 
 /** A throwaway home with `~/.noa/config.json` written from `doc`. */
@@ -317,5 +318,23 @@ describe('persisting the default model', () => {
     expect(await okPort.configured()).toBe('a');
     expect(await okPort.setDefault('b')).toEqual({ ok: true });
     expect(await okPort.configured()).toBe('b');
+  });
+});
+
+describe('readSkillsDisable (the live re-read)', () => {
+  it('returns the stored names and tolerates a missing file or section', async () => {
+    const home = await homeWith({ skills: { disable: ['alpha', 'beta'] } });
+    expect(await readSkillsDisable(home)).toEqual(['alpha', 'beta']);
+
+    const empty = await homeWith({ approval: 'auto' });
+    expect(await readSkillsDisable(empty)).toEqual([]);
+
+    const missing = await mkdtemp(path.join(tmpdir(), 'noa-cfg-'));
+    expect(await readSkillsDisable(missing)).toEqual([]);
+  });
+
+  it('throws on a broken document so the caller keeps the list in force', async () => {
+    const home = await homeWith('{ broken');
+    await expect(readSkillsDisable(home)).rejects.toThrow(/invalid JSON/u);
   });
 });

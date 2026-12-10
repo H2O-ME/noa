@@ -21,7 +21,7 @@ import type { ChatProvider, CronFireSink, ModelCatalogPort } from '@noa/core';
 import { createAgentKernel, createLlmReviewer, type CallReviewer, type Kernel } from '@noa/plugins';
 import { runningQqBotChannel } from '@noa/channel-qq';
 import { loadConfig, type Config } from './config.js';
-import { readPluginEntries } from './config-read.js';
+import { readPluginEntries, readSkillsDisable } from './config-read.js';
 import { readPluginEntryConfig, modelDefaultsPort, setPluginEntry, setSkillEnabled } from './config-write.js';
 import { modelCatalogPort } from './model-catalog.js';
 import { loadModelsDev } from './models-dev.js';
@@ -147,6 +147,9 @@ export async function bootKernel(opts: BootOptions): Promise<Kernel> {
     persist: {
       readPluginEntry: (id) => readPluginEntryConfig(id, homedir),
       readPluginEntries: () => readPluginEntries(homedir),
+      // The live re-read behind `Kernel.reloadConfig`: the skill list is not part
+      // of the plugin tree, so a hand edit of `skills.disable` needs its own door.
+      readSkillsDisable: () => readSkillsDisable(homedir),
       setPluginEntry: (id, patch) => setPluginEntry(id, patch, homedir),
       setSkillEnabled: (name, enabled) => setSkillEnabled(name, enabled, homedir),
     },

@@ -39,6 +39,15 @@ export const CHANNEL_LIVE =
 export const CONFIG_HEALED = '提示：上面的废弃键已按当前形状重写回配置文件，之后启动不再提示。';
 
 /**
+ * A hand edit reached the live kernel. The second half is not decoration: an
+ * operator who edits `provider.baseURL` and reads "配置已热更新" would believe the
+ * endpoint moved, so the line names what did NOT apply and where the live switch
+ * for the model is.
+ */
+export const CONFIG_RELOADED =
+  '配置已热更新：插件行与技能已生效。provider / approval 段仍是启动时读的（模型用 /model、档位用 /perm 即时切换），改完需重启。';
+
+/**
  * Three causes, three next actions — merging them into one hint is the bug.
  *
  * The parameter type is the three kinds that HAVE a refusal; the fourth row

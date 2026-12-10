@@ -103,6 +103,7 @@ export function facade(env: Environment): Kernel {
     roster: () => env.describePlugins(),
     setPluginEnabled: (name, enabled) => env.setPluginEnabled(name, enabled),
     setSkillEnabled: (name, enabled) => env.setSkillEnabled(name, enabled),
+    reloadConfig: () => env.reloadConfig(),
     setWorkspace: (dir) => setWorkspace(env, dir),
     dispose: () => host().dispose(),
   };

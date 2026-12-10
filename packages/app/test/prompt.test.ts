@@ -11,6 +11,7 @@ import {
   buildNoaSystemPrompt,
   NOA_HISTORY_NOTE,
   NOA_IDENTITY,
+  NOA_SELF_CONFIG,
   NOA_TOOLS,
   QQ_CHANNEL_HINT,
 } from '../src/prompt.js';
@@ -61,6 +62,16 @@ describe('buildNoaSystemPrompt', () => {
     expect(prompt.startsWith('You are 小助手, a cat.')).toBe(true);
     expect(prompt).not.toContain('You are Noa');
     expect(prompt).toContain(NOA_HISTORY_NOTE);
+  });
+
+  it('keeps the self-config facts under a replaced persona', () => {
+    // 人格替换的是「你是谁」，不是「这台部署能做什么」。自改的边界（哪些热更新、
+    // provider 需重启）说错了就是一次「已改好」的谎报。
+    const prompt = buildNoaSystemPrompt('You are 小助手, a cat.');
+    expect(prompt).toContain(NOA_SELF_CONFIG);
+    expect(NOA_SELF_CONFIG).toContain('~/.noa/config.json');
+    expect(NOA_SELF_CONFIG).toContain('plugins.entries');
+    expect(NOA_SELF_CONFIG).toContain('restart');
   });
 
   it('names the mid-run marker the kernel actually writes', () => {

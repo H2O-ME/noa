@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { tools as toolsKey, type Plugin } from '@noa/core';
@@ -69,6 +69,33 @@ export async function loadSkills(roots: SkillRoot[]): Promise<SkillMetadata[]> {
     }
   }
   return [...byName.values()];
+}
+
+/**
+ * A change signature over the skill roots: every discoverable skill file's
+ * path, mtime and size.
+ *
+ * The host polls this to notice a skill being added, edited or removed while the
+ * process runs — the other half of "modify itself". Only the entries `loadSkills`
+ * would actually read are included, so a stray `.md` note or a directory without
+ * `SKILL.md` cannot trigger a reload that changes nothing.
+ * @param roots - the ordered roots `loadSkills` walks.
+ * @returns a stable string; equal signatures mean the same discoverable set.
+ */
+export async function skillsSignature(roots: SkillRoot[]): Promise<string> {
+  const parts: string[] = [];
+  for (const root of roots) {
+    const entries = await readdir(root.dir, { withFileTypes: true }).catch(() => undefined);
+    if (entries === undefined) continue;
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const locator = locateSkillFile(root.dir, entry);
+      if (locator === undefined) continue;
+      const info = await stat(locator.file).catch(() => undefined);
+      if (info === undefined) continue;
+      parts.push(`${locator.file}:${info.mtimeMs}:${info.size}`);
+    }
+  }
+  return parts.join('|');
 }
 
 /** The two recognized entry shapes; `undefined` for anything else. */

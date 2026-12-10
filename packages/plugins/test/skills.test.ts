@@ -1,10 +1,10 @@
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ChatProvider, StreamEvent } from '@noa/core';
 import { agentsSkillsRoot } from '@noa/core';
-import { createAgentKernel, PluginHost, loadSkills, parseSkillFrontmatter, readSkillBody, skillsPlugin } from '../src/index.js';
+import { createAgentKernel, PluginHost, loadSkills, parseSkillFrontmatter, readSkillBody, skillsPlugin, skillsSignature } from '../src/index.js';
 import { rowsOf } from './plugin-rows.js';
 
 async function writeSkill(root: string, name: string, content: string): Promise<void> {
@@ -207,6 +207,34 @@ describe('flat `<name>.md` skills', () => {
     await writeSkill(root, 'packaged', '---\nname: packaged\ndescription: p\n---\nP');
     const skills = await loadSkills([{ dir: root, level: 'project' }]);
     expect(skills.map((s) => s.name).sort()).toEqual(['flat', 'packaged']);
+  });
+});
+
+describe('skillsSignature', () => {
+  it('moves when a skill is added, edited or removed — and not for a non-skill file', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'nova-skills-sig-'));
+    const roots = [{ dir: root, level: 'project' as const }];
+    const empty = await skillsSignature(roots);
+
+    await writeSkill(root, 'alpha', '---\nname: alpha\n---\nONE');
+    const added = await skillsSignature(roots);
+    expect(added).not.toBe(empty);
+    expect(added).toContain('alpha');
+
+    // A file discovery would not read must not move the signature.
+    await writeFile(path.join(root, 'notes.txt'), 'not a skill', 'utf8');
+    expect(await skillsSignature(roots)).toBe(added);
+
+    await writeSkill(root, 'alpha', '---\nname: alpha\n---\nONE, EDITED');
+    const edited = await skillsSignature(roots);
+    expect(edited).not.toBe(added);
+
+    await rm(path.join(root, 'alpha'), { recursive: true, force: true });
+    expect(await skillsSignature(roots)).toBe(empty);
+  });
+
+  it('answers empty for roots that do not exist', async () => {
+    expect(await skillsSignature([{ dir: path.join(tmpdir(), 'noa-no-such-root'), level: 'user' }])).toBe('');
   });
 });
 
