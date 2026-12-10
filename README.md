@@ -27,14 +27,14 @@ noa                      # 启动常驻机器人
 
 ## 架构
 
-pnpm workspace，8 个包，依赖严格单向：
+pnpm workspace，9 个包，依赖严格单向：
 
 | 包 | 职责 |
 | --- | --- |
 | `@noa/core` | 内核：agent 循环、消息模型、会话持久化、插件容器（**零上游依赖**） |
 | `@noa/ai` | OpenAI 兼容流式客户端 + 向量模型客户端（手写 fetch + SSE，含重试与用量提取） |
 | `@noa/plugins` | 能力插件 + 内核装配单点 `createAgentKernel()` |
-| `@noa/plugin-subagent` / `plugin-ptc` / `plugin-memory` | 三个扩展插件包，按 spec **动态装载**（包缺席只坏一行） |
+| `@noa/plugin-subagent` / `plugin-ptc` / `plugin-memory` / `plugin-fish-audio` | 四个扩展插件包，按 spec **动态装载**（包缺席只坏一行） |
 | `@noa/channel-qq` | QQ 官方机器人通道（WebSocket 网关 + REST 被动回复） |
 | `@noa/app` | 应用壳：配置、内核装配、常驻宿主、`noa` 可执行入口 |
 
@@ -159,6 +159,19 @@ Noa 的提示词是**产品自己的**，住在 `packages/app/src/prompt.ts`（�
 - 相似度低于 `minSimilarity`（默认 0.25）的向量命中按「没匹配上」处理：真实嵌入模型里不相关的文本对余弦也在 0.1~0.3，不加地板的话，一个记忆里根本没有的话题也会返回它最不相关的 5 条。不同模型分布不同（BGE 这类基线偏高），所以它是配置项不是常量。
 
 **向量模型走 provider 的凭证**：`embedModel` 与 `reviewModel` 同形，复用 `provider.baseURL` / `apiKey`，不重复配置密钥。**注意不会回退到 `provider.model`**——把对话模型名发到 `/embeddings` 是 404。
+
+## 语音（Fish Audio）
+
+`@noa/plugin-fish-audio`（advanced 档，默认关）移植自 Hermes market 的同名官方插件，接 [Fish Audio API](https://fish.audio/)。在 `plugins.entries` 里给它一行、`config.apiKey` 用 `{env:FISH_API_KEY}` 引用密钥即可启用：
+
+```json
+{ "id": "@noa/plugin-fish-audio", "enabled": true,
+  "config": { "apiKey": "{env:FISH_API_KEY}" } }
+```
+
+四个工具：`fish_speak`（带情绪 / 多角色的语音合成，落到 `~/.noa/cache/fish-audio/`）、`fish_transcribe`（音频转写，可出 SRT）、`fish_voices`（音色库检索 / 自有音色列表）、`fish_account`（离线模型目录与费用估算）。**合成 / 转写 / 试听按 Fish 账户计费**，所以会花钱或上传文件的两个工具（`fish_speak` / `fish_transcribe`）走 `execute` 审批档；`fish_voices` 只做 GET 检索（`network`，自动放行），`fish_account` 纯离线（`read`，自动放行）。
+
+移植只取了服务的 REST 契约与安全纪律（密钥只在 Authorization 头、baseURL 仅 https 或本机 http、禁止重定向、响应 64 MiB 上限、POST 不重试以免重复扣费）。Hermes 专属的那部分没有对应 seam，故未移植：CLI / Desktop 页面、skills、输出后变换 hook、语音标记 / MEDIA 协议、实时听写、配置和发音字典的 write 工具。QQ 通道的入站语音**已由宿主转写**（不必再调 `fish_transcribe`），生成的音频目前只能作为**文件附件**发出（没有语音气泡接口）。
 
 ## 命令
 

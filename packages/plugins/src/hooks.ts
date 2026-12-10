@@ -16,6 +16,14 @@
  *    `ToolCallScope` is forwarded verbatim, because the gate decides with the
  *    engine of the session that issued the call.
  *  - `afterToolResult` is a waterfall over the result text.
+ *
+ * Every chain runs under a wall-clock budget (`withHookTimeout`): a hook that
+ * never settles must not hang the turn forever. The budget is enforced at the
+ * CHAIN level — the race wraps the whole `ctx.waterfall` / `ctx.serial` call —
+ * never inside the waterfall's `next()` delegation, so a timeout discards the
+ * chain's outcome wholesale and the established fallbacks (original request,
+ * original result, deny) apply to a whole chain, with
+ * `assertToolSetUnchanged` still validating the request that is sent.
  */
 import {
   afterToolResult as afterToolResultEvent,
@@ -46,6 +54,54 @@ import {
  */
 const composed = new WeakMap<Context, AgentHooks>();
 
+/**
+ * Wall-clock budget for one hook CHAIN invocation, modelled on Hermes'
+ * `plugins.hook_callback_timeout` — on the order of seconds, not minutes: a
+ * hook does in-process work (transform a request, classify a result), so
+ * anything still running after a few seconds is stuck, not slow. 5s is the
+ * same order as that knob and generous for in-process transforms, while
+ * bounding a hung hook's damage to one turn segment instead of the run.
+ *
+ * This one budget governs every chain, `beforeToolCall` included. That chain
+ * starts with the approval gate (`permission-gate.ts` — priority unchanged),
+ * whose human-wait leg (the approval broker, budgeted in core at
+ * `DEFAULT_APPROVAL_WAIT_MS`) legitimately exceeds 5s, so a slow human answer
+ * is denied here as `hook timeout` — fail-closed, the same direction the
+ * broker itself takes when its wait expires — but the deny reason now names
+ * the hook instead of leaving the call hanging silently. Excluding the gate's
+ * wait would need a gate-specific seam; out of scope here, and permission
+ * verdict semantics are untouched either way.
+ */
+export const HOOK_CHAIN_TIMEOUT_MS = 5_000;
+
+/** Raised when a hook chain exceeds its budget; carries the hook's name. */
+export class HookTimeoutError extends Error {
+  constructor(readonly hookName: string, readonly budgetMs: number) {
+    super(`hook timeout: "${hookName}" chain exceeded ${budgetMs}ms budget`);
+    this.name = 'HookTimeoutError';
+  }
+}
+
+/**
+ * Race a whole chain invocation against its budget. The chain promise keeps
+ * running in the background after a timeout — JS cannot cancel a listener —
+ * so its late settlement is swallowed here (both fates observed, never an
+ * unhandled rejection) and the caller proceeds on the timeout path. The timer
+ * is cleared whenever the chain settles first, so a fast chain never holds
+ * the event loop open.
+ */
+async function withHookTimeout<T>(hookName: string, budgetMs: number, run: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new HookTimeoutError(hookName, budgetMs)), budgetMs);
+  });
+  try {
+    return await Promise.race([run(), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function composeHooks(ctx: Context): AgentHooks {
   const cached = composed.get(ctx);
   if (cached !== undefined) return cached;
@@ -60,7 +116,14 @@ function buildHooks(ctx: Context): AgentHooks {
       const before = req.tools === undefined ? undefined : new Set(req.tools.map((tool) => tool.name));
       let out: ChatRequest;
       try {
-        out = (await ctx.waterfall(beforeLlmCallEvent, req)) ?? req;
+        // Chain-level budget, not per-listener: the race wraps the WHOLE
+        // waterfall, so a timeout discards the chain's outcome wholesale —
+        // never a half-delegated `next()` rewrite — and the guard below still
+        // validates the request that is actually sent (the original, here).
+        out =
+          (await withHookTimeout('beforeLLMCall', HOOK_CHAIN_TIMEOUT_MS, () =>
+            ctx.waterfall(beforeLlmCallEvent, req),
+          )) ?? req;
       } catch (err) {
         // A request-transform hook (goal persistence, prompt sections, ...) threw.
         // Run the turn on the original request rather than aborting a healthy model
@@ -75,10 +138,19 @@ function buildHooks(ctx: Context): AgentHooks {
     beforeToolCall: async (call: ToolCall, scope?: ToolCallScope): Promise<ToolCallVerdict> => {
       let verdict: ToolCallVerdict | undefined;
       try {
-        verdict = await ctx.serial(beforeToolCallEvent, call, scope ?? {});
+        verdict = await withHookTimeout('beforeToolCall', HOOK_CHAIN_TIMEOUT_MS, () =>
+          ctx.serial(beforeToolCallEvent, call, scope ?? {}),
+        );
       } catch (err) {
         // A throwing/rejecting hook has proven itself untrustworthy; fail
         // closed with an actionable reason instead of aborting the whole run.
+        // A timeout denies the same way, but names the hook and the budget —
+        // the reason reaches the model, so "hook timeout" stays distinguishable
+        // from a policy denial. (`HookTimeoutError`'s message already starts
+        // with `hook timeout`, hence no `hook failed:` prefix on that branch.)
+        if (err instanceof HookTimeoutError) {
+          return { action: 'deny', reason: err.message };
+        }
         return { action: 'deny', reason: `hook failed: ${errMessage(err)}` };
       }
       if (verdict === undefined) return { action: 'allow' };
@@ -90,7 +162,11 @@ function buildHooks(ctx: Context): AgentHooks {
     },
     afterToolResult: async (call: ToolCall, result: string): Promise<string> => {
       try {
-        return (await ctx.waterfall(afterToolResultEvent, call, result)) ?? result;
+        return (
+          (await withHookTimeout('afterToolResult', HOOK_CHAIN_TIMEOUT_MS, () =>
+            ctx.waterfall(afterToolResultEvent, call, result),
+          )) ?? result
+        );
       } catch (err) {
         // Post-execution transforms (memory indexing, listeners) run AFTER the tool
         // already succeeded. Their failure must not discard the real result or replace
@@ -104,7 +180,11 @@ function buildHooks(ctx: Context): AgentHooks {
       // plugin that returns `{ action: 'steer' }` (or `{ action: 'stop' }`)
       // wins; `undefined` passes to the next listener.
       try {
-        const verdict = await ctx.serial(beforeTurnEndEvent, turnCtx);
+        // Same chain-level budget and the same fail direction as its siblings:
+        // a hung turn-end hook must not pin an already-finished turn.
+        const verdict = await withHookTimeout('beforeTurnEnd', HOOK_CHAIN_TIMEOUT_MS, () =>
+          ctx.serial(beforeTurnEndEvent, turnCtx),
+        );
         if (verdict === undefined || verdict === null) return;
         return verdict;
       } catch (err) {

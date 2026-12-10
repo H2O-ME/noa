@@ -4,17 +4,16 @@
  * There is ONE plugin protocol: core's `Plugin`
  * (`{ name, manifest?, Config?, inject?, apply(ctx, config) }`), the same shape
  * the container loads and the same shape a third-party module exports. Lifecycle
- * belongs to `PluginLoader` (core), which reconciles a tree of stable entries.
+ * belongs to `PluginLoader` (core), which reconciles a flat list of stable rows.
  *
  * This class is a thin projection: it owns the shared root `Context` and the
- * loader, provides the loader AS a service (so a plugin can add, restart and drop
- * rows itself), and exposes the registries the loop and the surfaces read. It
- * owns no activation logic of its own — an entry that is not in the tree is not
- * loaded, and a disabled entry starts nothing.
+ * loader as a public field; plugins do not reach it as a service. It exposes the
+ * registries the loop and the surfaces read. It owns no activation logic of its
+ * own — an entry that is not in the tree is not loaded, and a disabled entry
+ * starts nothing.
  */
 import {
   commands as commandsKey,
-  loader as loaderKey,
   tools as toolsKey,
   Context,
   PluginLoader,
@@ -35,7 +34,8 @@ export const TOOLBOX_ENTRY_ID = 'toolbox';
 export class PluginHost {
   /** The container this host speaks for — the kernel shares this root. */
   readonly context: Context;
-  private readonly loader: PluginLoader;
+  /** The tree owner. Public for embedders/tests; plugins do not reach it as a service. */
+  readonly loader: PluginLoader;
 
   constructor(
     readonly rootDir: string,
@@ -43,11 +43,6 @@ export class PluginHost {
   ) {
     this.context = context ?? Context.createRoot();
     this.loader = new PluginLoader(this.context);
-    // The loader is a SERVICE, not a host-private object: a plugin that wants to
-    // contribute rows at runtime, restart a misbehaving neighbour, or ship an
-    // installable capability uses exactly the operations the host does. There is
-    // no separate "plugin API" for plugins to be limited by.
-    this.context.provide(loaderKey, this.loader);
   }
 
   /**

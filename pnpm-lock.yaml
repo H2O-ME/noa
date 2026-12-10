@@ -78,6 +78,16 @@ importers:
         specifier: ^26.4.0
         version: 26.6.5
 
+  packages/plugin-fish-audio:
+    dependencies:
+      '@noa/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@types/node':
+        specifier: ^26.4.0
+        version: 26.6.5
+
   packages/plugin-memory:
     dependencies:
       '@noa/core':
@@ -118,6 +128,9 @@ importers:
         specifier: ^26.4.0
         version: 26.6.5
     optionalDependencies:
+      '@noa/plugin-fish-audio':
+        specifier: workspace:*
+        version: link:../plugin-fish-audio
       '@noa/plugin-memory':
         specifier: workspace:*
         version: link:../plugin-memory

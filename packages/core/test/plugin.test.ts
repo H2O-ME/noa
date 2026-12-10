@@ -159,30 +159,6 @@ describe('effects and teardown', () => {
     expect(root.get(counter)).toBeUndefined();
   });
 
-  it('disposes children with their parent', async () => {
-    const root = Context.createRoot(silent);
-    let childGone = false;
-    const parent = root.plugin({
-      name: 'parent',
-      apply: (ctx) => {
-        const child = ctx.plugin({
-          name: 'child',
-          apply: (inner) => {
-            inner.effect(
-              () => () => {
-                childGone = true;
-              },
-              'child-effect',
-            );
-          },
-        });
-        expect(child.state).toBe('active');
-      },
-    });
-    await parent.dispose();
-    expect(childGone).toBe(true);
-  });
-
   it('leaves no trace when a plugin throws mid-activation', async () => {
     const root = Context.createRoot(silent);
     await expect(

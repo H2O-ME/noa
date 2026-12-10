@@ -13,9 +13,9 @@
  * settings flip, which is exactly the rebuild-everything behaviour the entry
  * tree exists to end.
  *
- * `plugin` / `isolate` / `intercept` stay identity-compared in the loader: those
- * are CODE, and a caller that builds an equivalent wrapper inline really has
- * declared a different scope.
+ * `plugin` / `isolate` stay identity-compared in the loader: those are CODE, and
+ * a caller that builds an equivalent wrapper inline really has declared a
+ * different scope.
  *
  * ## Why the plain-data guard
  *

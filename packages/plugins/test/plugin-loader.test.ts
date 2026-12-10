@@ -1,5 +1,5 @@
 /**
- * Contract group 1 — LOADER SEMANTICS, as the plugin tree relies on them.
+ * Contract group 1 — LOADER SEMANTICS, as the flat plugin row list relies on them.
  *
  * `PluginLoader` (core) is the one thing that decides whether a row is on, and
  * it is the reason a re-roster is a diff rather than a rebuild. The claims worth
@@ -8,12 +8,9 @@
  *  - `create` / `update` / `remove` / `reconcile` converge, and an UNCHANGED row
  *    keeps the same fiber and is NOT re-applied — otherwise every workspace
  *    switch would tear down and re-register every plugin (the rebuild-everything
- *    behaviour the entry tree exists to end);
- *  - a group's SUBTREE comes and goes with the group, and reconciling a group
- *    edits its children in place;
- *  - `isolate` forks ONE service name into the subtree's own provider without
+ *    behaviour the flat row list exists to end);
+ *  - `isolate` forks ONE service name into the row's own provider without
  *    touching what anyone else reads;
- *  - `intercept` wraps a service for the scope that declared it;
  *  - **failure isolation**: one row whose body throws neither stops its sibling
  *    nor escapes the reconcile — the reason lands on that row's `error`.
  *
@@ -47,7 +44,7 @@ function provider(name: string, value: string): Plugin {
 }
 
 function loaderOf(host: PluginHost): PluginLoader {
-  return host.context.must(key<PluginLoader>('loader'));
+  return host.loader;
 }
 
 describe('the plugin loader', () => {
@@ -65,7 +62,7 @@ describe('the plugin loader', () => {
     expect(fiberBefore).toBeDefined();
     expect(applies.count).toBe(1);
 
-    // Converge on a tree that still holds `kept` and no longer holds `dropped`:
+    // Converge on a list that still holds `kept` and no longer holds `dropped`:
     // the kept row must be the SAME activation — same fiber, body NOT re-run.
     await loader.reconcile([{ id: 'kept', plugin: kept }]);
     expect(loader.list().map((entry) => entry.id)).toEqual(['kept']);
@@ -120,36 +117,7 @@ describe('the plugin loader', () => {
     expect(applies.count).toBe(4);
   });
 
-  it('brings a group\'s subtree with the group, and edits it in place', async () => {
-    const host = new PluginHost('.');
-    const loader = loaderOf(host);
-    const group: PluginEntryOptions = {
-      id: 'group',
-      group: true,
-      entries: [{ id: 'child', plugin: provider('child', 'from-child') }],
-    };
-
-    await loader.create(group);
-    // Depth-first: the group's own row precedes its child, and both are listed.
-    expect(loader.list().map((entry) => entry.id)).toEqual(['group', 'child']);
-    expect(loader.get('child')?.parentId).toBe('group');
-    expect(host.context.get(svc)).toBe('from-child');
-
-    // Reconciling the group with a DIFFERENT child set is an in-place edit: the
-    // group's own context survives, so whatever it provides is not rebuilt.
-    const groupContext = loader.get('group')?.context;
-    await loader.reconcile([{ ...group, entries: [{ id: 'other', plugin: marker('other') }] }]);
-    expect(loader.list().map((entry) => entry.id)).toEqual(['group', 'other']);
-    expect(loader.get('group')?.context).toBe(groupContext);
-    // The child that left took its registration with it.
-    expect(host.context.get(svc)).toBeUndefined();
-
-    // Dropping the group takes the whole subtree.
-    await loader.remove('group');
-    expect(loader.list()).toEqual([]);
-  });
-
-  it('isolate forks one service name for the subtree only', async () => {
+  it('isolate forks one service name for the row only', async () => {
     const host = new PluginHost('.');
     const loader = loaderOf(host);
 
@@ -173,29 +141,6 @@ describe('the plugin loader', () => {
     expect(inner.value).toBe('inner-value');
     expect(host.context.must(svc)).toBe('outer-value');
     expect(loader.get('isolated')?.error).toBeUndefined();
-  });
-
-  it('intercept wraps a service for the scope that declared it', async () => {
-    const host = new PluginHost('.');
-    const loader = loaderOf(host);
-    const seen = { value: undefined as string | undefined };
-
-    await loader.create({ id: 'provider', plugin: provider('provider', 'raw') });
-    await loader.create({
-      id: 'wrapper',
-      plugin: {
-        name: 'wrapper',
-        apply: (ctx) => {
-          // Read through the interceptor this very row declared: the wrapping
-          // scope sees the wrapper, everyone else sees the raw provider.
-          seen.value = ctx.must(svc);
-        },
-      },
-      intercept: { 'loader-semantics-probe': (inner) => `${String(inner)}!` },
-    });
-
-    expect(seen.value).toBe('raw!');
-    expect(host.context.must(svc)).toBe('raw');
   });
 
   it('records a failing row WITHOUT failing its sibling or the reconcile', async () => {

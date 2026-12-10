@@ -18,7 +18,7 @@ import { errMessage } from '../errors.js';
 import { oneLineText } from '../text.js';
 import { Fiber, type Runtime } from './fiber.js';
 import { normalize, runReverse } from './effects.js';
-import { ServiceStore, ServiceUnavailable, type InterceptMap, type ServiceInterceptor } from './store.js';
+import { ServiceStore, ServiceUnavailable } from './store.js';
 import {
   resolvePlugin,
   type AnyPlugin,
@@ -30,7 +30,6 @@ export interface ContextInit {
   runtime: Runtime;
   fiber?: Fiber | undefined;
   symbols: Record<string, symbol>;
-  intercepts?: InterceptMap | undefined;
   root?: Context | undefined;
   entryId?: string | undefined;
 }
@@ -40,11 +39,6 @@ export class Context {
   readonly runtime: Runtime;
   readonly fiber: Fiber | undefined;
   readonly symbols: Record<string, symbol>;
-  /**
-   * The interceptor chain this scope reads through. Inherited by prototype, so
-   * the NEAREST scope that declares one for a name decides for its subtree.
-   */
-  readonly intercepts: InterceptMap | undefined;
   /**
    * Which plugin row owns this context, when one does.
    *
@@ -58,7 +52,6 @@ export class Context {
     this.runtime = init.runtime;
     this.fiber = init.fiber;
     this.symbols = init.symbols;
-    this.intercepts = init.intercepts;
     this.root = init.root ?? this;
     this.entryId = init.entryId;
   }
@@ -93,13 +86,13 @@ export class Context {
 
   /** Read a service; undefined when no live provider supplies it. */
   get<T>(key: ServiceKey<T> | string): T | undefined {
-    return this.runtime.store.read(this.symbols, nameOf(key), this.intercepts, this) as T | undefined;
+    return this.runtime.store.read(this.symbols, nameOf(key)) as T | undefined;
   }
 
   /** Read a required service; a miss names both the service and the reader. */
   must<T>(key: ServiceKey<T> | string): T {
     const name = nameOf(key);
-    const value = this.runtime.store.read(this.symbols, name, this.intercepts, this);
+    const value = this.runtime.store.read(this.symbols, name);
     if (value === undefined) {
       const who = this.fiber === undefined ? 'the assembly' : `plugin "${this.fiber.name}"`;
       throw new ServiceUnavailable(name, who);
@@ -108,7 +101,7 @@ export class Context {
   }
 
   /** Register a service for as long as the owning plugin lives. */
-  provide<T>(key: ServiceKey<T> | string, value: T, check?: () => boolean): Dispose {
+  provide<T>(key: ServiceKey<T> | string, value: T): Dispose {
     const name = nameOf(key);
     const symbol = this.runtime.store.keyFor(this.symbols, name);
     return this.effect(() => {
@@ -116,7 +109,6 @@ export class Context {
         name,
         value,
         fiber: this.fiber,
-        check,
       });
       return () => this.runtime.store.unregister(symbol);
     }, `provide(${name})`);
@@ -153,8 +145,10 @@ export class Context {
    * with the plugin's own error).
    *
    * `entryId` names the ROW this plugin belongs to when a loader is creating
-   * one, so the plugin can address its own row (install sub-rows under it,
-   * read its own settings) without the host passing a handle around.
+   * one, so the plugin can identify itself (read its own settings, stamp its
+   * log lines) without the host passing a handle around. It is a label only:
+   * a fiber created here is not owned by the caller's fiber and will not be
+   * disposed with it.
    */
   plugin<T>(plugin: AnyPlugin | AnyPlugin[], config?: T, name?: string, entryId?: string): Fiber {
     // A single-element array is admitted as a convenience; anything else is a
@@ -174,12 +168,10 @@ export class Context {
       this.runtime,
       resolved,
       this.symbols,
-      this.fiber,
-      (f) => new Context({
+      (f: Fiber) => new Context({
         runtime: this.runtime,
         fiber: f,
         symbols: this.symbols,
-        intercepts: this.intercepts,
         root: this.root,
         entryId,
       }),
@@ -232,37 +224,31 @@ export class Context {
       runtime: this.runtime,
       fiber: this.fiber,
       symbols,
-      intercepts: this.intercepts,
       root: this.root,
       entryId: this.entryId,
     });
   }
 
   /**
-   * A child scope that reads a DIFFERENT set of implementations.
+   * A child scope that forks `isolate` names into their own symbols.
    *
-   * This is the mechanism behind a plugin row that isolates or wraps services:
-   * `isolate` gives the name a fresh key (so the subtree's provider is private
-   * to it and replaces what callers see), and `intercept` wraps whatever the
-   * name otherwise resolves to (so the subtree reads through the plugin's own
-   * code). Both are inherited by prototype, so a nested row can refine its
-   * parent's choice rather than restating it.
-   * @param options - the names to fork and the wrappers to install.
+   * This is the mechanism behind a plugin row that isolates a service: the
+   * subtree's provider is private to it and replaces what callers in the
+   * subtree see, while everyone outside keeps reading the global. The
+   * inherited map is by prototype, so a nested row can fork further names
+   * rather than restating its parent's list.
+   * @param names - service names to fork for the subtree.
    * @returns the child scope.
    */
   scope(options: {
     isolate?: readonly string[] | undefined;
-    intercept?: Readonly<Record<string, ServiceInterceptor>> | undefined;
   }): Context {
     const symbols: Record<string, symbol> = Object.create(this.symbols);
     for (const name of options.isolate ?? []) symbols[name] = Symbol(`${name}#${this.entryId ?? 'scope'}`);
-    const intercepts: InterceptMap = Object.create(this.intercepts ?? null) as InterceptMap;
-    for (const [name, wrap] of Object.entries(options.intercept ?? {})) intercepts[name] = wrap;
     return new Context({
       runtime: this.runtime,
       fiber: this.fiber,
       symbols,
-      intercepts: Object.keys(intercepts).length > 0 ? intercepts : undefined,
       root: this.root,
       entryId: this.entryId,
     });
@@ -271,9 +257,10 @@ export class Context {
   /**
    * This same scope, labelled with the row it serves.
    *
-   * The loader stamps a row's context so the plugin can address its own row —
-   * install sub-rows under it, read its own settings — without being handed a
-   * handle. Nothing about resolution changes.
+   * The loader stamps a row's context so the plugin can identify its own row —
+   * read its own settings, stamp its log lines — without being handed a handle.
+   * Nothing about resolution changes, and nothing gains ownership of another
+   * fiber: a label is not a parent.
    * @param id - the owning row's id.
    * @returns a context identical to this one, reporting `id` as its row.
    */
@@ -282,7 +269,6 @@ export class Context {
       runtime: this.runtime,
       fiber: this.fiber,
       symbols: this.symbols,
-      intercepts: this.intercepts,
       root: this.root,
       entryId: id,
     });

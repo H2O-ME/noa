@@ -30,20 +30,6 @@ import type { AskQuestionsFn } from '../user-question.js';
 import { event, type EventKey } from './events.js';
 import { key, type ServiceKey } from './types.js';
 
-/* ── loader ────────────────────────────────────────────────────────────── */
-
-/**
- * The plugin tree itself, as a service.
- *
- * A plugin holding this reaches the same row lifecycle the host does — `create`,
- * `update`, `remove` — so a plugin can contribute its own subtree at runtime
- * instead of asking the host for a named extension point. It sits here with the
- * other keys rather than next to its implementation because this file is the one
- * place that says WHAT can be replaced; `loader.ts` only says how loading works.
- */
-export const loader: ServiceKey<import('./loader.js').PluginLoader> =
-  key<import('./loader.js').PluginLoader>('loader');
-
 /* ── llm ───────────────────────────────────────────────────────────────── */
 
 /**

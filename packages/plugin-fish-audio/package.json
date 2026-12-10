@@ -1,0 +1,28 @@
+{
+  "name": "@noa/plugin-fish-audio",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Fish Audio 插件：情绪化语音合成、音频转写、音色库检索（advanced 档，需 API key）。",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@noa/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

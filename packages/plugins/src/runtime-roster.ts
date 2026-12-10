@@ -90,7 +90,7 @@ async function runRoster(env: Environment, opts: CreateKernelOptions): Promise<v
     ...(skills.length > 0 ? [skillsPlugin(skills)] : []),
     permissionGatePlugin,
   ];
-  const rows = await buildTree(builtins, env.state.pluginEntries, opts);
+  const rows = await buildTree(builtins, env.state.pluginEntries, opts, { log: env.root.log });
   // Every row goes to the loader, switched-off ones included: `disabled` keeps
   // its place on the panel without creating a fiber, which is exactly what
   // "off" means. A row that could not even be IMPORTED has nothing to activate

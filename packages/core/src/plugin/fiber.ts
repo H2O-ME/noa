@@ -44,7 +44,6 @@ let nextUid = 1;
 export class Fiber {
   readonly uid = nextUid++;
   readonly ctx: Context;
-  readonly children = new Set<Fiber>();
   state: FiberState = 'pending';
   error: unknown;
   /** The validated config handed to the plugin body. */
@@ -70,12 +69,10 @@ export class Fiber {
     readonly runtime: Runtime,
     readonly resolved: ResolvedPlugin,
     readonly symbols: Record<string, symbol>,
-    readonly parent: Fiber | undefined,
     makeContext: ContextFactory,
     private readonly raw: unknown = {},
   ) {
     this.ctx = makeContext(this);
-    this.parent?.children.add(this);
     runtime.fibers.add(this);
   }
 
@@ -94,13 +91,12 @@ export class Fiber {
       throw new Error(`plugin "${this.name}" tried to register "${label}" while disposed`);
     }
     const disposers = normalize(body());
-    const report = this.reporter(label);
-    const record: EffectRecord = { label, dispose: () => runReverse(disposers, report) };
+    const record: EffectRecord = { label, dispose: () => runReverse(disposers, this.reporter(label)) };
     this.effects.push(record);
     return () => {
       const index = this.effects.indexOf(record);
       if (index >= 0) this.effects.splice(index, 1);
-      return runReverse(disposers, report);
+      return runReverse(disposers, this.reporter(label));
     };
   }
 
@@ -199,10 +195,8 @@ export class Fiber {
     return this.state === 'active' || this.state === 'failed';
   }
 
-  /** Dispose every registration, newest first. Children go first. */
+  /** Dispose every registration, newest first. */
   async teardown(): Promise<void> {
-    for (const child of [...this.children].reverse()) await child.dispose();
-    this.children.clear();
     // Each record's own undo already reports its own failure, so this report is
     // the backstop for the day that stops being true.
     await runReverse(
@@ -219,7 +213,6 @@ export class Fiber {
     // Supersede any in-flight activation, so its `finish` cannot resurrect us.
     this.attempt++;
     await this.teardown();
-    this.parent?.children.delete(this);
     this.runtime.fibers.delete(this);
   }
 

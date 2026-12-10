@@ -24,9 +24,7 @@ export { EventRegistry, event, isBailed, type EventKey, type Listener, type Next
 export {
   ServiceStore,
   ServiceUnavailable,
-  type InterceptMap,
   type ServiceImpl,
-  type ServiceInterceptor,
 } from './store.js';
 export {
   enabledByDefault,
@@ -64,7 +62,6 @@ export {
   executionEnvironment,
   jobs,
   llm,
-  loader,
   modelControl,
   modelDefaults,
   pluginConfig,

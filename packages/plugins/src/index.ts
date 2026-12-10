@@ -9,6 +9,7 @@
  * row (manifest), its own config schema and the services it injects, so adding
  * one is never a change to this package.
  */
+export type { Plugin, PluginEntryOptions } from '@noa/core';
 export * from './permission.js';
 export * from './reviewer.js';
 export * from './host.js';

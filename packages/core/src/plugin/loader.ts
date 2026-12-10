@@ -1,10 +1,10 @@
 /**
- * The plugin LOADER — the one owner of plugin-tree lifecycle, and a SERVICE.
+ * The plugin LOADER — the one owner of plugin-row lifecycle.
  *
- * A running kernel is a TREE of entries. An entry has a stable `id`, a plugin
- * object (or nested rows, when it is a group), raw config, an enabled state, and
- * optionally a private scope for the services it isolates or wraps. The loader is
- * the only component that turns a desired tree into live fibers and back.
+ * A running kernel is a flat list of rows. A row has a stable `id`, a plugin
+ * object, raw config, an enabled state, and optionally a private scope for the
+ * services it isolates. The loader is the only component that turns a desired
+ * list into live fibers and back.
  *
  * ## Why this exists instead of the array the host used to keep
  *
@@ -22,12 +22,9 @@
  *
  * ## Plugins are not guests
  *
- * `PluginLoader` is provided as the `loader` service, so a plugin reaches the
- * same operations the host does: `create` / `update` / `remove` add, restart and
- * drop other rows at runtime, under its own row. Combined with `isolate` and
- * `intercept` (see `Context.scope`), that is the whole extension model — a plugin
- * can substitute or wrap any service, contribute its own subtree, and take the
- * whole thing down again, without the host exposing a curated API per capability.
+ * `PluginLoader` is a host-owned public field (`PluginHost.loader`); plugins
+ * cannot reach it through a service key. Row lifecycle is driven by the host
+ * via `reconcile` — plugins do not add, restart or drop other rows themselves.
  *
  * ## A failing plugin is DATA
  *
@@ -35,69 +32,52 @@
  * they are never thrown out of `reconcile`/`create`/`update`. A broken plugin
  * therefore cannot stop the boot, cannot stop another row from loading, and
  * cannot take down the process — the operator sees the failed row and the reason.
- * Only PROGRAMMING errors throw: an unknown id, a duplicate id, a group row with
- * no children. That split is what "one plugin cannot crash the host" means in
- * code.
+ * Only PROGRAMMING errors throw: an unknown id, a duplicate id, a row with no
+ * plugin. That split is what "one plugin cannot crash the host" means in code.
  *
  * Deliberately NOT here: module resolution, import-cache invalidation, and the
- * dependency graph a code HMR system needs. This loader reconciles a CONFIG tree
+ * dependency graph a code HMR system needs. This loader reconciles a CONFIG list
  * (add/update/remove rows); replacing the code of an already-imported module is a
- * different project. See `docs/plugin-architecture-refactor.md`.
+ * different project.
  */
 import type { Context } from './context.js';
 import type { Fiber } from './fiber.js';
 import { errMessage } from '../errors.js';
 import { sameConfig } from './config-equal.js';
-import type { ServiceInterceptor } from './store.js';
 import type { AnyPlugin } from './types.js';
 
-/** One row of the desired tree. `id` is the identity that survives a reconcile. */
+/** One row of the desired list. `id` is the identity that survives a reconcile. */
 export interface PluginEntryOptions {
   /**
    * Stable identity: the roster row, the diagnostics name, the RPC namespace,
    * and the key the operator's config entry uses.
    */
   readonly id: string;
-  /** The row's plugin. Absent exactly when `group` is set. */
-  readonly plugin?: AnyPlugin;
+  /** The row's plugin. */
+  readonly plugin: AnyPlugin;
   /** Raw config handed to the plugin's own `Config` schema by the fiber. */
   readonly config?: unknown;
   /** Off rows stay on the list and keep their row, but never activate. */
   readonly disabled?: boolean;
-  /** A row that only carries other rows (`entries`) and applies nothing itself. */
-  readonly group?: boolean;
-  /** Nested rows. A group's children live under the group's own scope. */
-  readonly entries?: readonly PluginEntryOptions[];
   /**
-   * Service names this row's subtree resolves PRIVATELY, so the provider it
-   * registers replaces what its subtree reads. The name is untouched outside.
+   * Service names this row resolves PRIVATELY, so the provider it registers
+   * replaces what the row's own code reads. The name is untouched outside.
    */
   readonly isolate?: readonly string[];
-  /**
-   * Services this row's subtree reads THROUGH the given wrapper. The nearest row
-   * that declares one for a name decides for its subtree; the wrapper receives
-   * the value it wraps plus the reading context.
-   */
-  readonly intercept?: Readonly<Record<string, ServiceInterceptor>>;
 }
 
 /** One live row. A disabled row has no fiber — that IS what disabled means. */
 export interface PluginEntry {
   readonly id: string;
-  readonly plugin: AnyPlugin | undefined;
+  readonly plugin: AnyPlugin;
   readonly config: unknown;
   readonly disabled: boolean;
-  readonly group: boolean;
-  /** Nested rows, in activation order. */
-  readonly entries: readonly PluginEntry[];
-  /** The row's own context, when it has one (groups and active plugins alike). */
+  /** The row's own context. */
   readonly context: Context;
-  /** Absent for a group, for a disabled row, and for one that failed to apply. */
+  /** Absent for a disabled row, and for one that failed to apply. */
   readonly fiber: Fiber | undefined;
-  /** Why an enabled, non-group row has no fiber: its plugin threw or did not load. */
+  /** Why an enabled row has no fiber: its plugin threw or did not load. */
   readonly error: string | undefined;
-  /** The owning group's id, when this row is nested. */
-  readonly parentId: string | undefined;
 }
 
 /**
@@ -105,7 +85,7 @@ export interface PluginEntry {
  *
  * `config` is compared by VALUE (see `config-equal.ts`): it is data re-read from
  * the config document on every roster, so identity comparison would read an
- * unchanged file as an edit to every row. `plugin` / `isolate` / `intercept`
+ * unchanged file as an edit to every row. `plugin` / `isolate`
  * stay identity-compared — those are CODE, and a caller that builds an
  * equivalent wrapper inline has declared a different scope.
  */
@@ -114,16 +94,12 @@ function sameRow(current: ManagedEntry, next: PluginEntryOptions): boolean {
     current.options.plugin === next.plugin &&
     sameConfig(current.options.config, next.config) &&
     (current.options.disabled === true) === (next.disabled === true) &&
-    (current.options.group === true) === (next.group === true) &&
-    current.options.isolate === next.isolate &&
-    current.options.intercept === next.intercept
+    current.options.isolate === next.isolate
   );
 }
 
 interface ManagedEntry {
   options: PluginEntryOptions;
-  parentId: string | undefined;
-  children: string[];
   context: Context;
   fiber: Fiber | undefined;
   error: string | undefined;
@@ -136,31 +112,23 @@ export class PluginLoader {
   /**
    * The serialization queue. Every public mutation goes through it, so a settings
    * flip, a workspace switch and a plugin's own runtime install can never
-   * interleave two half-applied trees.
+   * interleave two half-applied lists.
    */
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly context: Context) {}
 
-  /** Every row, depth-first in activation order. */
+  /** Every row, in activation order. */
   list(): readonly PluginEntry[] {
-    const out: PluginEntry[] = [];
-    const visit = (id: string): void => {
-      const managed = this.rows.get(id);
-      if (managed === undefined) return;
-      out.push(this.project(managed));
-      for (const child of managed.children) visit(child);
-    };
-    for (const id of this.roots) visit(id);
-    return out;
-  }
-
-  /** The top-level rows only (what the operator's config lists). */
-  top(): readonly PluginEntry[] {
     return this.roots
       .map((id) => this.rows.get(id))
       .filter((managed): managed is ManagedEntry => managed !== undefined)
       .map((managed) => this.project(managed));
+  }
+
+  /** The rows as a list (same order as `list`). */
+  top(): readonly PluginEntry[] {
+    return this.list();
   }
 
   get(id: string): PluginEntry | undefined {
@@ -168,11 +136,11 @@ export class PluginLoader {
     return managed === undefined ? undefined : this.project(managed);
   }
 
-  /** Activate one row under `parentId` (a group id, or the root when omitted). */
-  create(options: PluginEntryOptions, parentId?: string): Promise<PluginEntry> {
+  /** Activate one row. */
+  create(options: PluginEntryOptions): Promise<PluginEntry> {
     return this.transaction(async () => {
       if (this.rows.has(options.id)) throw new Error(`plugin entry "${options.id}" already exists`);
-      await this.activate(options, parentId);
+      await this.activate(options);
       return this.get(options.id)!;
     });
   }
@@ -189,30 +157,29 @@ export class PluginLoader {
     });
   }
 
-  /** Remove one row and its subtree. Idempotent. */
+  /** Remove one row. Idempotent. */
   remove(id: string): Promise<void> {
     return this.transaction(() => this.drop(id));
   }
 
   /**
    * Converge on `options`: activate new rows, replace changed ones, drop the
-   * rest. Unchanged rows keep their identity and their live registrations, and
-   * a group's children are reconciled IN PLACE rather than rebuilt.
+   * rest. Unchanged rows keep their identity and their live registrations.
    *
    * Never rejects for a plugin's own failure — see the file header. The returned
    * entries carry `error` for the rows that failed, which is how a caller reports
    * a bad row without the kernel dying to say so.
    * @param options - the desired top-level rows.
-   * @returns the resulting top-level rows.
+   * @returns the resulting rows.
    */
   reconcile(options: readonly PluginEntryOptions[]): Promise<readonly PluginEntry[]> {
     return this.transaction(async () => {
-      await this.converge(this.roots, options, undefined);
+      await this.converge(this.roots, options);
       return this.top();
     });
   }
 
-  /** Unload every row, deepest last. */
+  /** Unload every row, newest first. */
   dispose(): Promise<void> {
     return this.transaction(async () => {
       for (const id of [...this.roots].reverse()) await this.drop(id);
@@ -231,65 +198,52 @@ export class PluginLoader {
     return run;
   }
 
-  /** Diff one level of the tree: drop, create, replace, and recurse into groups. */
+  /** Diff the list: drop, create, replace. */
   private async converge(
     currentIds: readonly string[],
     wanted: readonly PluginEntryOptions[],
-    parentId: string | undefined,
   ): Promise<void> {
     const byId = new Map(wanted.map((option) => [option.id, option]));
     // Dropping first frees the ids a later row might reuse, and unloads
     // dependents before the providers they inject.
     //
     // No copy of `currentIds` is needed: `drop` → `detach` REBINDS the owner's
-    // list (`this.roots = this.roots.filter(...)`, `parent.children = …`) rather
-    // than splicing it, so the array being iterated here cannot change under us.
+    // list (`this.roots = this.roots.filter(...)`) rather than splicing it, so
+    // the array being iterated here cannot change under us.
     for (const id of currentIds) {
       if (!byId.has(id)) await this.drop(id);
     }
     for (const option of wanted) {
       const managed = this.rows.get(option.id);
       if (managed === undefined) {
-        await this.activate(option, parentId);
+        await this.activate(option);
         continue;
       }
       if (!sameRow(managed, option)) {
         await this.replace(option, managed);
-        continue;
       }
-      // Unchanged row: still reconcile its children, so a nested edit does not
-      // require tearing down the group (and with it every sibling).
-      if (managed.options.group === true) await this.converge(managed.children, option.entries ?? [], option.id);
     }
   }
 
-  /** Bring one row (and a group's children) up. Records failure instead of throwing. */
-  private async activate(options: PluginEntryOptions, parentId: string | undefined): Promise<void> {
-    if (options.group !== true && options.plugin === undefined) {
-      throw new Error(`plugin entry "${options.id}" has no plugin and is not a group`);
+  /** Bring one row up. Records failure instead of throwing. */
+  private async activate(options: PluginEntryOptions): Promise<void> {
+    if (options.plugin === undefined) {
+      throw new Error(`plugin entry "${options.id}" has no plugin`);
     }
-    const parentContext = parentId === undefined ? this.context : this.rows.get(parentId)?.context;
-    if (parentContext === undefined) throw new Error(`unknown parent group "${parentId}" for entry "${options.id}"`);
-    const scope = parentContext.scope({ isolate: options.isolate, intercept: options.intercept });
+    const scope = this.context.scope({ isolate: options.isolate });
     const context = scope.labelled(options.id);
     const managed: ManagedEntry = {
       options,
-      parentId,
-      children: [],
       context,
       fiber: undefined,
       error: undefined,
     };
     this.rows.set(options.id, managed);
-    this.attach(options.id, parentId);
+    this.attach(options.id);
     // The row exists from here on, even when its plugin is off or throws: the
     // panel draws it, the operator can switch it, and the reason is recorded.
     if (options.disabled === true) return;
-    if (options.group === true) {
-      await this.converge(managed.children, options.entries ?? [], options.id);
-      return;
-    }
-    const fiber = context.plugin(options.plugin as AnyPlugin, options.config, options.id, options.id);
+    const fiber = context.plugin(options.plugin, options.config, options.id, options.id);
     managed.fiber = fiber;
     // A reload that fails at RUNTIME (a provider swap) must land on the row the
     // panel reads, exactly like a boot-time failure does — otherwise a plugin
@@ -306,13 +260,12 @@ export class PluginLoader {
     }
   }
 
-  /** Dispose and forget one row, children first. */
+  /** Dispose and forget one row. */
   private async drop(id: string): Promise<void> {
     const managed = this.rows.get(id);
     if (managed === undefined) return;
-    for (const child of [...managed.children].reverse()) await this.drop(child);
     this.rows.delete(id);
-    this.detach(id, managed.parentId);
+    this.detach(id);
     await managed.fiber?.dispose();
   }
 
@@ -322,14 +275,14 @@ export class PluginLoader {
    * A failed activation is not the same as a failed EDIT: the operator changed
    * something, the new plugin body threw, and the honest outcome is a ROW that
    * says so — with its reason — rather than a kernel that lost a capability
-   * silently. The previous row is NOT restored (the doc here used to claim it
-   * was): restoring it would run code the config no longer describes, so the
-   * new row keeps its place on the panel carrying `error`.
+   * silently. The previous row is NOT restored: it would run code the config no
+   * longer describes, so the new row keeps its place on the panel carrying
+   * `error`.
    */
   private async replace(options: PluginEntryOptions, previous: ManagedEntry): Promise<void> {
-    const parentId = previous.parentId;
+    void previous;
     await this.drop(options.id);
-    await this.activate(options, parentId);
+    await this.activate(options);
     const failed = this.rows.get(options.id)?.error;
     if (failed === undefined) return;
     // The new row is on the list with its reason (the operator asked for it, and
@@ -338,22 +291,12 @@ export class PluginLoader {
     this.context.log('warn', `plugin "${options.id}" kept its row after a failed reload: ${failed}`);
   }
 
-  private attach(id: string, parentId: string | undefined): void {
-    if (parentId === undefined) {
-      if (!this.roots.includes(id)) this.roots.push(id);
-      return;
-    }
-    const parent = this.rows.get(parentId);
-    if (parent !== undefined && !parent.children.includes(id)) parent.children.push(id);
+  private attach(id: string): void {
+    if (!this.roots.includes(id)) this.roots.push(id);
   }
 
-  private detach(id: string, parentId: string | undefined): void {
-    if (parentId === undefined) {
-      this.roots = this.roots.filter((root) => root !== id);
-      return;
-    }
-    const parent = this.rows.get(parentId);
-    if (parent !== undefined) parent.children = parent.children.filter((child) => child !== id);
+  private detach(id: string): void {
+    this.roots = this.roots.filter((root) => root !== id);
   }
 
   private project(managed: ManagedEntry): PluginEntry {
@@ -362,15 +305,9 @@ export class PluginLoader {
       plugin: managed.options.plugin,
       config: managed.options.config,
       disabled: managed.options.disabled === true,
-      group: managed.options.group === true,
-      entries: managed.children
-        .map((child) => this.rows.get(child))
-        .filter((child): child is ManagedEntry => child !== undefined)
-        .map((child) => this.project(child)),
       context: managed.context,
       fiber: managed.fiber,
       error: managed.error,
-      parentId: managed.parentId,
     };
   }
 }

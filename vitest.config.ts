@@ -15,6 +15,7 @@ export default defineConfig({
       { find: '@noa/plugin-subagent', replacement: fileURLToPath(new URL('./packages/plugin-subagent/src/index.ts', import.meta.url)) },
       { find: '@noa/plugin-ptc', replacement: fileURLToPath(new URL('./packages/plugin-ptc/src/index.ts', import.meta.url)) },
       { find: '@noa/plugin-memory', replacement: fileURLToPath(new URL('./packages/plugin-memory/src/index.ts', import.meta.url)) },
+      { find: '@noa/plugin-fish-audio', replacement: fileURLToPath(new URL('./packages/plugin-fish-audio/src/index.ts', import.meta.url)) },
       { find: '@noa/app', replacement: fileURLToPath(new URL('./packages/app/src/index.ts', import.meta.url)) },
     ],
   },

@@ -20,6 +20,7 @@
     "@noa/core": "workspace:*"
   },
   "optionalDependencies": {
+    "@noa/plugin-fish-audio": "workspace:*",
     "@noa/plugin-memory": "workspace:*",
     "@noa/plugin-ptc": "workspace:*",
     "@noa/plugin-subagent": "workspace:*"

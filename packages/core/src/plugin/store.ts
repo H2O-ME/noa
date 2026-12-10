@@ -4,16 +4,14 @@
  * that declared the name, which is what turns "swap the provider" into
  * "dependents reload" without any boot-order bookkeeping.
  *
- * ## Interception
+ * ## Isolation
  *
- * A scope may also WRAP a service instead of replacing it: the nearest scope
- * that declares an interceptor for a name decides what its subtree reads, and
- * the interceptor receives the value it is wrapping. Replacement (`isolate`)
- * and wrapping (`intercept`) are the two halves of one power — a plugin can
- * substitute another plugin's implementation, or sit in front of it and change
- * what callers see. There is no privileged list of "interceptable" services:
- * every key in the store can be wrapped, tools and the agent loop's own seams
- * included, because they are ordinary services.
+ * A scope may fork a service NAME into its own symbol (`Context.isolate`):
+ * the subtree's provider replaces what the subtree reads, and nobody outside
+ * the scope sees it. That is the whole of the wrapping story — there is no
+ * interceptor chain; a plugin that wants different behaviour registers a
+ * different implementation under the forked name, exactly like the provider
+ * it replaces.
  */
 import type { Fiber } from './fiber.js';
 
@@ -22,31 +20,7 @@ export interface ServiceImpl {
   value: unknown;
   /** The fiber that provided it; undefined for values registered by the root. */
   fiber: Fiber | undefined;
-  /** Availability predicate: a false/throwing check reads as "not ready". */
-  check: (() => boolean) | undefined;
-  /**
-   * Memoized wrappers, keyed by the interceptor function.
-   *
-   * The interceptor object belongs to a scope and is stable for that scope's
-   * lifetime, so a consumer that resolved a wrapped service keeps the SAME
-   * object across reads. Rebuilding one per read would break the identity
-   * comparisons plenty of callers legitimately make.
-   */
-  wrapped?: Map<unknown, unknown>;
 }
-
-/**
- * Wraps one service for the scope that declared it.
- *
- * `inner` is what the scope would otherwise read (the parent's implementation,
- * or another interceptor further out), and the reading context is passed so a
- * wrapper can read other services — the usual reason to wrap one is to consult
- * another.
- */
-export type ServiceInterceptor = (inner: unknown, ctx: unknown) => unknown;
-
-/** The interceptor map a scope inherits and may override. */
-export type InterceptMap = Record<string, ServiceInterceptor>;
 
 export class ServiceStore {
   private readonly impls = new Map<symbol, ServiceImpl>();
@@ -84,54 +58,17 @@ export class ServiceStore {
     this.notify(impl.name);
   }
 
-  /** The live implementation, or undefined when absent or not available. */
+  /** The live implementation, or undefined when absent. */
   resolve(symbols: Record<string, symbol>, name: string): ServiceImpl | undefined {
-    const impl = this.impls.get(this.keyFor(symbols, name));
-    if (impl === undefined) return undefined;
-    if (impl.check !== undefined) {
-      try {
-        if (!impl.check()) return undefined;
-      } catch {
-        return undefined;
-      }
-    }
-    return impl;
+    return this.impls.get(this.keyFor(symbols, name));
   }
 
   /**
-   * The value a scope actually reads: the implementation, wrapped by the nearest
-   * interceptor its chain declares for that name.
-   *
-   * A wrapper that throws is not a service outage — the caller gets the
-   * unwrapped implementation rather than a hole where a capability used to be.
-   * A plugin that breaks an API it chose to wrap must not take that API away
-   * from everyone else.
-   * @param symbols - the reading scope's symbol map.
-   * @param name - the service name.
-   * @param intercepts - the reading scope's interceptor chain, when it has one.
-   * @param ctx - the reading context, handed to the interceptor.
-   * @returns the resolved value, or undefined when no provider supplies it.
+   * The value a scope actually reads: the implementation registered under the
+   * scope's symbol for `name` (frozen by `isolate`, global otherwise).
    */
-  read(
-    symbols: Record<string, symbol>,
-    name: string,
-    intercepts: InterceptMap | undefined,
-    ctx: unknown,
-  ): unknown {
-    const impl = this.resolve(symbols, name);
-    if (impl === undefined) return undefined;
-    const wrap = intercepts?.[name];
-    if (wrap === undefined) return impl.value;
-    const memo = (impl.wrapped ??= new Map<unknown, unknown>());
-    if (memo.has(wrap)) return memo.get(wrap);
-    let value: unknown;
-    try {
-      value = wrap(impl.value, ctx);
-    } catch {
-      value = impl.value;
-    }
-    memo.set(wrap, value);
-    return value;
+  read(symbols: Record<string, symbol>, name: string): unknown {
+    return this.resolve(symbols, name)?.value;
   }
 
   /** Provider identity for one name — the epoch component of dependents. */
