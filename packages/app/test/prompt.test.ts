@@ -42,7 +42,7 @@ describe('buildNoaSystemPrompt', () => {
     // 条件注册的：只能在第二节出现。
     // `switch_workspace` 刻意不在这份名单里：这个产品不传 `workspace.onChange`，所以它
     // 永远不注册——列在这里只是一条点不亮的按钮。真实现状由 `tool-roster.test.ts` 钉住。
-    for (const name of ['run_code', 'subagent', 'skill', 'memory', 'recall', 'create_goal', 'update_goal']) {
+    for (const name of ['run_code', 'subagent', 'skill', 'memory', 'recall', 'create_goal', 'update_goal', 'fish_speak']) {
       expect(conditional).toContain(name);
       expect(available).not.toContain(name);
     }

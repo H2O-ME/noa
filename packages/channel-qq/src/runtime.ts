@@ -226,7 +226,7 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
     const openid = peerId.slice(sep + 1);
     // 媒体先换 file_info（与场景绑定：单聊/群聊两套上传接口，见 `QqApi`），再走
     // 同一条发送分发。URL 媒体失败时降级为纯文本链接（Hermes：caption-as-text
-    // 兜底）——正文不丢；本地文件失败没有回落，错误如实上抛。
+    // 兜底）——正文不丢；本地文件失败没有链接可降级，语音先降级成文件再上抛。
     let effectiveRich = rich;
     if (rich?.file !== undefined) {
       try {
@@ -242,10 +242,20 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
       }
     }
     if (effectiveRich?.localFile !== undefined) {
-      const fileInfo = await api.uploadLocal(kind, openid, {
-        fileType: effectiveRich.localFile.fileType,
-        path: effectiveRich.localFile.path,
-      });
+      const local = effectiveRich.localFile;
+      let fileInfo: string;
+      try {
+        fileInfo = await api.uploadLocal(kind, openid, { fileType: local.fileType, path: local.path });
+      } catch (err) {
+        // A voice upload can be refused for a container the platform will not
+        // take as a bubble (Fish Audio's ogg is the live case). The audio is
+        // still worth delivering, and a file attachment is the honest
+        // degradation — throwing here would lose it entirely, and a text link
+        // to a server-local path is useless to the person on the phone.
+        if (local.fileType !== 3) throw err;
+        log(`qqbot: voice upload failed for ${peerId}, retrying as a file: ${String(err)}`);
+        fileInfo = await api.uploadLocal(kind, openid, { fileType: 4, path: local.path });
+      }
       effectiveRich = { fileInfo };
     }
     const sent = await sendDispatch(kind, openid, content, msgId, effectiveRich);

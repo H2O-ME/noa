@@ -55,7 +55,10 @@ function bodyOf(init: { body?: string | Uint8Array } | undefined): Record<string
  * 上传四步的响应都按平台形状给：prepare 回 `upload_id` + 分片、part_finish 回 200、
  * merge（`/files`）回 `file_info`、消息接口回消息 id。
  */
-function rig(): { send: (peerId: string, rich: unknown) => Promise<string[]>; calls: Call[] } {
+function rig(opts: { failMerge?: (fileType: unknown) => boolean } = {}): {
+  send: (peerId: string, rich: unknown) => Promise<string[]>;
+  calls: Call[];
+} {
   const calls: Call[] = [];
   const channel = createQqBotChannel({
     appId: 'app',
@@ -80,7 +83,15 @@ function rig(): { send: (peerId: string, rich: unknown) => Promise<string[]>; ca
       // 预签名 URL 的裸 PUT：签名在 URL 里，不带鉴权头。
       if (target === 'https://cdn.test/part_1') return jsonResponse(200, {});
       if (target.includes('/upload_part_finish')) return jsonResponse(200, {});
-      if (target.endsWith('/files')) return jsonResponse(200, { file_info: 'FILE_INFO' });
+      if (target.endsWith('/files')) {
+        // The merge is where the platform finally commits to a container, so it
+        // is the realistic place a declared voice type is refused after a
+        // successful prepare.
+        if (opts.failMerge?.(call.body['file_type']) === true) {
+          return jsonResponse(400, { message: 'unsupported media container' });
+        }
+        return jsonResponse(200, { file_info: 'FILE_INFO' });
+      }
       return jsonResponse(200, { id: `out-${calls.length}` });
     },
     socketFactory: async () => ({ send: () => undefined, close: () => undefined, onMessage: () => undefined, onClose: () => undefined }),
@@ -132,6 +143,33 @@ describe('local file upload follows the conversation kind', () => {
     expect(calls.some((call) => call.url.includes('/v2/groups/'))).toBe(false);
     const message = calls.find((call) => call.url.includes('/messages'));
     expect(message?.url).toContain('/v2/users/U1/messages');
+  });
+
+  it('retries a rejected voice upload as a FILE instead of losing the audio', async () => {
+    // Fish Audio's ogg is the live case: audio the platform may refuse as a
+    // bubble. A thrown error would lose the file, and a text link to a
+    // server-local path is useless to the person on the phone — so the retry is
+    // a plain file attachment. The refusal is at MERGE: the prepare step
+    // already has its own as-file retry (`upload.ts`), so this pins the second
+    // layer, for a type the platform accepted at prepare and refused at commit.
+    const file = realFile('speech.ogg');
+    const { send, calls } = rig({ failMerge: (fileType) => fileType === 3 });
+
+    await send('c2c:U1', { localFile: { fileType: 3, path: file } });
+
+    const prepares = calls.filter((call) => call.url.includes('/upload_prepare'));
+    expect(prepares.map((call) => call.body['file_type'])).toEqual([3, 4]);
+    const media = calls.find((call) => call.url.includes('/messages') && call.body['msg_type'] === 7);
+    expect(media?.body['media']).toEqual({ file_info: 'FILE_INFO' });
+  });
+
+  it('does not retry a non-voice upload that failed', async () => {
+    const file = realFile('shot.png');
+    const { send, calls } = rig({ failMerge: () => true });
+
+    await expect(send('c2c:U1', { localFile: { fileType: 1, path: file } })).rejects.toThrow();
+    // One prepare, no second container: an image is not audio.
+    expect(calls.filter((call) => call.url.includes('/upload_prepare'))).toHaveLength(1);
   });
 });
 
