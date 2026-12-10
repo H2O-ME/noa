@@ -4,7 +4,8 @@
 import { newId } from '../ids.js';
 import { projectRequestImages } from '../image-projection.js';
 import { formatJobNotices } from '../job-types.js';
-import { trimRequestMessages } from '../request-trim.js';
+import { trimRequestMessages, type TrimPolicy } from '../request-trim.js';
+import { requestImageTokens } from '../auto-compact.js';
 import type { ChatRequest, UserMessage } from '../types.js';
 import type { AgentOptions } from './options.js';
 import { STALE_TODO_NAG, type NoticeState } from './notices.js';
@@ -38,6 +39,30 @@ import { STALE_TODO_NAG, type NoticeState } from './notices.js';
  * commits) so it cannot pollute the canonical history or the compaction
  * projection.
  */
+/**
+ * Decide which trim layers this request needs, from the pressure threshold.
+ *
+ * The threshold comes from `opts.trimThreshold` — a live thunk the assembly
+ * supplies (the resolved `CompactPressure.thresholdTokens` for the model in
+ * force), because the window moves with `/model`. Absent (a bare kernel, no
+ * policy) means no trim at all: the request goes out as-is and the provider's
+ * overflow, if any, is handled by the session's overflow-recovery path.
+ *
+ *  - image > threshold → snip (drop whole middle groups; the summary path
+ *    already ran in the hook chain, so this is the floor that still fits);
+ *  - image > 0.9 × threshold → micro too (ZCode's near-threshold clear,
+ *    keeping the newest 5 tool groups).
+ */
+function trimPolicyFor(request: ChatRequest, opts: AgentOptions): TrimPolicy {
+  const threshold = opts.trimThreshold?.();
+  if (threshold === undefined || threshold <= 0) return {};
+  const image = requestImageTokens(request);
+  if (image <= threshold) return {};
+  // Micro keeps the newest 3 tool groups (MICRO_KEEP_RECENT_TOOL_GROUPS).
+  if (image > threshold * 0.9) return { snip: true, micro: true };
+  return { snip: true };
+}
+
 export async function assembleRequest(opts: AgentOptions, notices: NoticeState): Promise<ChatRequest> {
   let request: ChatRequest = {
     messages: opts.messages,
@@ -54,10 +79,15 @@ export async function assembleRequest(opts: AgentOptions, notices: NoticeState):
   }
   notices.unaccounted = opts.jobs?.drainFinished(opts.scope?.sessionId) ?? [];
   notices.consumed = notices.unaccounted.length === 0;
-  // Request-level middle compression on a fresh array: the hook chain above
-  // saw (and possibly spliced) the true log; the wire snapshot trims from
-  // there. Ephemeral tails below append on top of the trimmed snapshot.
-  const trimmed = trimRequestMessages(request.messages);
+  // Request-level trims, CACHE-GATED (DSH/ZCode): the wire snapshot is
+  // byte-identical unless the pressure policy says this request still does
+  // not fit — snip fires only over the threshold, micro only near it. The
+  // hook chain above already compacted in place when it could; what runs
+  // here is the last resort for a request that is still too big, priced on
+  // the final image (system + tools + messages) rather than a guess.
+  // Ephemeral tails below append on top of the trimmed snapshot.
+  const policy = trimPolicyFor(request, opts);
+  const trimmed = trimRequestMessages(request.messages, policy);
   const tails: UserMessage[] = [];
   if (notices.unaccounted.length > 0) {
     tails.push({

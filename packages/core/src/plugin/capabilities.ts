@@ -47,6 +47,12 @@ export interface LlmService {
    */
   readonly model: string;
   /**
+   * The configured output cap in force (`provider.maxTokens`), or undefined
+   * when none was set. The compaction pressure policy reads it as the output
+   * reservation; a client that cannot report one reads as uncapped.
+   */
+  readonly maxTokens?: number;
+  /**
    * Pin subsequent requests of one session to a cache node. Called by the
    * session plumbing itself, so affinity can no longer be left unbound by a
    * surface that forgot to wire it.
@@ -330,6 +336,53 @@ export interface CompactionService {
 }
 
 export const compaction: ServiceKey<CompactionService> = key<CompactionService>('compaction');
+
+/* ── cron ──────────────────────────────────────────────────────────────── */
+
+/**
+ * The schedule store + scheduler seam. The data and the math live in
+ * `cron.ts` (pure); the TIMER lives in the plugins package's scheduler,
+ * which fires entries by handing their prompt to the target session. A
+ * consumer reads the store with `ctx.get` and degrades to "no schedules"
+ * when absent — a headless kernel still runs turns without a clock.
+ */
+export interface CronService {
+  /** Every entry, in file order. */
+  list(): readonly import('../cron.js').CronEntry[];
+  /** Add one entry; returns the stored row (id assigned). */
+  add(entry: Omit<import('../cron.js').CronEntry, 'id' | 'createdAt'>): Promise<import('../cron.js').CronEntry>;
+  /** Remove by id; returns whether a row existed. */
+  remove(id: string): Promise<boolean>;
+  /** Enable/disable by id; returns whether a row existed. */
+  setEnabled(id: string, enabled: boolean): Promise<boolean>;
+  /** Fire one entry NOW (also what the timer calls). */
+  fire(id: string): Promise<void>;
+}
+
+export const cron: ServiceKey<CronService> = key<CronService>('cron');
+
+/* ── cron fire sink ────────────────────────────────────────────────────── */
+
+/**
+ * How a cron fire reaches its peer. Supplied by the SURFACE (the QQ channel
+ * owns the peer sessions and the outbox) and published into the container by
+ * the assembly — exactly like `embeddings`/`transcription`/`pricing` — so the
+ * cron plugin reads it with `ctx.get` instead of being handed it through a
+ * constructor option. Absent means no clock can deliver: the `cron` row's
+ * tools refuse honestly and the scheduler never starts.
+ */
+export interface CronFireSink {
+  /**
+   * Run one prompt on one peer's conversation and deliver the answer.
+   * @returns the reply text (already delivered by the sink when it can).
+   */
+  fire(prompt: string, peerId: string): Promise<string>;
+  /** The home peer (most recent chat), or undefined when nobody has spoken. */
+  homePeer(): string | undefined;
+  log(line: string): void;
+}
+
+export const cronFire: ServiceKey<CronFireSink> = key<CronFireSink>('cron-fire');
 
 /* ── jobs ──────────────────────────────────────────────────────────────── */
 

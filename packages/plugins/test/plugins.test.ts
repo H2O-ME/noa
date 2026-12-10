@@ -376,6 +376,7 @@ describe('builtinPlugins', () => {
       'search_files',
       'bash',
       'jobs',
+      'cron',
       'todo_write',
       // Both web tools are unconditional. `web_search` used to register only when
       // this row's config named a search endpoint (「一个查不到的搜索工具比没有更糟」),

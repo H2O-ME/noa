@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@noa/ai": "workspace:*",
     "@noa/core": "workspace:*",
     "@noa/plugins": "workspace:*"
   },

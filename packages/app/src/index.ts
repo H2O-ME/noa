@@ -12,6 +12,8 @@ import { helpText } from './copy.js';
 import { parseArgs } from './cli-args.js';
 import { writeStarterConfig } from './channel-row.js';
 import { runHost } from './host.js';
+import { runSend } from './send.js';
+import { loadConfig } from './config.js';
 import { VERSION } from './version.js';
 
 async function main(): Promise<number> {
@@ -37,6 +39,16 @@ async function main(): Promise<number> {
         json: command.json,
         ...(command.workspace !== undefined ? { workspace: command.workspace } : {}),
       });
+    case 'send': {
+      // Standalone proactive send: needs the deployment config for the QQ
+      // row's credentials, nothing else (no kernel is booted).
+      const config = await loadConfig().catch(() => undefined);
+      if (config === undefined) {
+        console.error('读不到 ~/.noa/config.json：请先 noa init 并填好通道行凭据，或用 --app-id/--secret。');
+        return 2;
+      }
+      return await runSend({ argv: command.args, config });
+    }
   }
 }
 

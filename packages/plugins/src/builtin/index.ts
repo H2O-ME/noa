@@ -1,6 +1,7 @@
 import { type Plugin } from '@noa/core';
 import { askUserPlugin, type AskUserPluginOptions } from './ask-user.js';
 import { bashPlugin } from './bash.js';
+import { cronPlugin, type CronPluginOptions } from '../cron-plugin.js';
 import { fsReadPlugin, fsWritePlugin } from './fs.js';
 import { goalPlugin, type GoalPluginOptions } from './goal.js';
 import { jobsPlugin } from './jobs.js';
@@ -63,6 +64,14 @@ export interface BuiltinOptions {
    * validate a switch and then silently do nothing — worse than absent.
    */
   workspace?: WorkspacePluginOptions;
+  /**
+   * The cron store override (tests). Fires reach peers through the `cronFire`
+   * container service, published by the assembly only when the surface can
+   * deliver; when absent the `cron` tool/command still register but refuse
+   * honestly (no clock seat) — a schedule that can be taken but never fires
+   * is worse than no tool at all.
+   */
+  cron?: CronPluginOptions;
 }
 
 /**
@@ -87,6 +96,7 @@ export function builtinPlugins(options: BuiltinOptions): Plugin[] {
     searchPlugin({ trustedReadRoots, rootDir }),
     bashPlugin(),
     jobsPlugin(),
+    cronPlugin(options.cron ?? {}),
     todoPlugin(),
     // The web tools. Always buildable (see the docstring): both register
     // unconditionally — `web_search` walks a backend ladder that ends in a

@@ -35,6 +35,14 @@ export interface AgentOptions {
   /** Loop interception points; the plugin host composes plugins into this. */
   hooks?: AgentHooks;
   maxTurns?: number;
+  /**
+   * The compaction pressure threshold (prompt tokens) for the model in
+   * force, read LIVE per request assembly. Absent means no request-level
+   * trimming (the wire snapshot stays byte-identical — see `request-trim.ts`
+   * cache discipline); present, the assembly enables snip/micro only when
+   * the request image crosses it. A thunk because `/model` moves the window.
+   */
+  trimThreshold?: () => number | undefined;
   /** Tool results larger than this are offloaded to cacheDir. */
   maxToolResultBytes?: number;
   cacheDir?: string;

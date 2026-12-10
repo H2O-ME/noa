@@ -32,7 +32,14 @@ export interface HeadlessCompactTarget {
 }
 
 export interface HeadlessCompactOptions {
-  limit: number;
+  /**
+   * The pressure threshold in prompt tokens, read LIVE (a function): the
+   * window/policy resolves per session and re-resolves on `/model`, so a
+   * captured number would gate against the old model's window. `undefined`
+   * (no window known, no explicit limit) disables the gate — overflow
+   * recovery still stands.
+   */
+  limit: () => number | undefined;
   /** The compaction strategy to use (the `compaction` service). */
   compact: (options: CompactSessionOptions) => Promise<CompactedSession>;
   /** Where the summarizer request goes — same provider as the loop. */
@@ -40,6 +47,12 @@ export interface HeadlessCompactOptions {
   /** The session the compaction is appended to, re-read per request. */
   target: () => HeadlessCompactTarget | undefined;
   notice: (code: 'compact_failed' | 'compact_fused' | 'compact_alias_broken', text: string) => void;
+  /** The policy's retention + summary cap, read live like `limit`. */
+  policy?: () => { readonly retainTokens: number; readonly summaryMaxTokens: number } | undefined;
+  /** The system prompt replayed as the summary request's warm prefix. */
+  systemPrompt?: string;
+  /** The live tool set replayed with the summary request. */
+  tools?: () => readonly import('@noa/core').ToolDefinition[];
 }
 
 export function wrapHeadlessCompact(hooks: AgentHooks, options: HeadlessCompactOptions): void {
@@ -49,11 +62,19 @@ export function wrapHeadlessCompact(hooks: AgentHooks, options: HeadlessCompactO
     compact: async (messages: AgentMessage[]) => {
       const target = options.target();
       if (target === undefined) return;
+      const policy = options.policy?.();
       const outcome = await options.compact({
         client: options.client,
         session: target.session,
         messages,
         trigger: 'auto',
+        ...(policy === undefined
+          ? {}
+          : { retainTokens: policy.retainTokens, summaryMaxTokens: policy.summaryMaxTokens }),
+        ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
+        ...(options.tools !== undefined && options.systemPrompt !== undefined
+          ? { tools: options.tools() }
+          : {}),
       });
       target.commitCompaction(outcome, 'auto');
       target.notice('compacted', `已自动压缩上下文 — 保留 ${outcome.retained} 条最近用户消息`);

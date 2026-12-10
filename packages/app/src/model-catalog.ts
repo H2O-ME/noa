@@ -48,6 +48,13 @@ export interface CatalogOptions {
    * not silently reduce `/model` to a single row.
    */
   inputModalities?: readonly string[];
+  /**
+   * The operator's own context-window declaration for the model in force, in
+   * tokens. Wins per-field over models.dev (the same `resolveCapabilities`
+   * merge as modalities), so the pressure policy — which reads the window
+   * through this port — sees the hand-written value instead of standing down.
+   */
+  contextWindow?: number;
   /** A line per lookup that could not be answered, for the boot log. */
   log?: (message: string) => void;
 }
@@ -63,38 +70,56 @@ export interface CatalogOptions {
  * @returns the catalog port.
  */
 export function modelCatalogPort(baseURL: string, options: CatalogOptions = {}): ModelCatalogPort {
-  const override: ModelCapabilities | undefined = options.inputModalities === undefined
-    ? undefined
-    : { inputModalities: options.inputModalities };
+  const manualFields: ModelCapabilities = {
+    ...(options.inputModalities === undefined ? {} : { inputModalities: options.inputModalities }),
+    ...(options.contextWindow !== undefined ? { contextWindow: options.contextWindow } : {}),
+  };
+  const override: ModelCapabilities | undefined = Object.keys(manualFields).length === 0 ? undefined : manualFields;
   // One "models.dev cannot resolve this id" warning per model per port, not once
   // per image turn: capabilities() runs on every request that carries a picture.
   const loggedUnknown = new Set<string>();
   return {
     label: hostOf(baseURL) ?? '当前端点',
-    // No metadata source in this product for names or windows: an id renders as
-    // itself, with no percentage on a context gauge. Not a stub to be filled in
-    // later so much as the truth about a deployment that has no model directory
-    // for those fields.
-    describe: async () => undefined,
+    // The display half of the SAME resolved answer `capabilities()` returns:
+    // the gauge and the pressure policy must not disagree about the window
+    // (two readers, one precedence rule). No display NAME source exists in
+    // this product, so `name` stays absent and the id renders as itself.
+    describe: async (model) => {
+      const caps = await resolveFor(model, options, override, loggedUnknown);
+      return caps?.contextWindow === undefined ? undefined : { contextWindow: caps.contextWindow };
+    },
     // models.dev alone, overrides deliberately NOT applied — a settings view
     // needs to show what an untouched field would inherit. The raw view still
     // logs the unresolvable answer (deduped); it is not the per-turn in-force path.
     automatic: async (model) => capabilitiesFrom(answerFor(options, model, loggedUnknown, true)),
     // What is in force: the override first, then models.dev, then nothing.
-    capabilities: async (model) => {
-      // When the operator has explicitly declared modalities, that override is
-      // the trusted, authoritative adjudication: models.dev's inability to resolve
-      // this gateway alias is neither new nor actionable, and the generic "unknown,
-      // images sent with a path" warning could contradict the override (e.g.
-      // ["text"] withholds images entirely). Only warn on the in-force path when
-      // there is no override, and even then once per model.
-      const discovered = capabilitiesFrom(
-        answerFor(options, model, loggedUnknown, override === undefined),
-      );
-      if (override === undefined && discovered === undefined) return undefined;
-      return resolveCapabilities(override, discovered);
-    },
+    capabilities: async (model) => await resolveFor(model, options, override, loggedUnknown),
   };
+}
+
+/**
+ * The in-force answer, shared by `capabilities()` and `describe()` so the
+ * window the gauge draws and the window the pressure policy prices come from
+ * ONE resolution.
+ *
+ * When the operator has explicitly declared modalities, that override is the
+ * trusted, authoritative adjudication: models.dev's inability to resolve this
+ * gateway alias is neither new nor actionable, and the generic "unknown,
+ * images sent with a path" warning could contradict the override (e.g.
+ * ["text"] withholds images entirely). Only warn on the in-force path when
+ * there is no override, and even then once per model.
+ */
+async function resolveFor(
+  model: string,
+  options: CatalogOptions,
+  override: ModelCapabilities | undefined,
+  loggedUnknown: Set<string>,
+): Promise<ModelCapabilities | undefined> {
+  const discovered = capabilitiesFrom(
+    answerFor(options, model, loggedUnknown, override === undefined),
+  );
+  if (override === undefined && discovered === undefined) return undefined;
+  return resolveCapabilities(override, discovered);
 }
 
 /**

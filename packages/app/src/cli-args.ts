@@ -12,6 +12,7 @@ export type CliCommand =
   | { readonly kind: 'version' }
   | { readonly kind: 'run'; readonly check: boolean; readonly json: boolean; readonly workspace?: string }
   | { readonly kind: 'init'; readonly workspace?: string }
+  | { readonly kind: 'send'; readonly args: readonly string[] }
   | { readonly kind: 'error'; readonly message: string };
 
 /**
@@ -24,6 +25,9 @@ export type CliCommand =
  */
 export function parseArgs(argv: readonly string[]): CliCommand {
   if (argv.length === 0) return { kind: 'run', check: false, json: false };
+  // `send` owns the rest of argv wholesale: its flags (--content "…") are
+  // values, not our flags, and must not be reinterpreted here.
+  if (argv[0] === 'send') return { kind: 'send', args: argv.slice(1) };
 
   const positional: string[] = [];
   let check = false;

@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { AgentMessage, ChatProvider, ChatRequest, UserMessage } from './types.js';
+import type { AgentMessage, ChatProvider, ChatRequest, ToolDefinition, UserMessage } from './types.js';
 import type { Session, SessionEvent } from './session.js';
 import { COMPACT_SUMMARY_PREFIX, compactionSurface } from './session.js';
 import { isAbortMarker } from './agent/options.js';
@@ -10,6 +10,7 @@ import { estimateMessageTokens } from './estimate.js';
 import { newId } from './ids.js';
 import { isContextFragment } from './context-fragment.js';
 import { toolOutputsDir } from './paths.js';
+import { groupMessages } from './request-trim.js';
 
 /**
  * Compaction as a durable in-place operation (dsh-style): instead of
@@ -44,10 +45,26 @@ export const COMPACT_ASK = [
 ].join('\n');
 
 /**
- * Char budget for verbatim recent messages retained after compaction
- * (codex keeps a 20k-token budget; NovaAgent approximates with chars).
+ * Fallback char budget for verbatim recent messages retained after compaction
+ * when no token-priced retention was supplied (a bare kernel). The pressure
+ * policy supplies a token budget (`retainTokens`) in production; this stays
+ * the shape a policy-less caller gets, so `/compact` on a test harness does
+ * not need a window to work.
  */
 export const COMPACT_RECENT_BUDGET_CHARS = 32_000;
+
+/**
+ * The tool-result pruner's defaults (DSH `compaction-tool-result-pruner`):
+ * a result over 8,192 chars is trimmed to its first 4,096 plus its last
+ * 1,024, joined by a marker. Trimming runs ONLY inside a compaction that a
+ * trigger qualified — below-pressure conversations are never touched — and
+ * it makes no model call, so it can relieve pressure enough to skip the
+ * summary entirely.
+ */
+export const PRUNE_THRESHOLD_CHARS = 8_192;
+export const PRUNE_HEAD_CHARS = 4_096;
+export const PRUNE_TAIL_CHARS = 1_024;
+export const PRUNE_MARKER = '\n\n[... tool result middle pruned ...]\n\n';
 
 /**
  * Structured prompt for an INCREMENTAL update: when the session surface
@@ -110,6 +127,36 @@ export function serializeConversationForSummary(messages: AgentMessage[]): strin
 }
 
 /**
+ * The pruner: replace every over-budget tool-result body with head + marker +
+ * tail (DSH constants above). Returns a NEW array when anything was trimmed
+ * and the input reference when nothing was — the caller splices only on a
+ * real trim, so a below-pressure pass leaves the surface byte-identical.
+ *
+ * The result keeps its call, id, name and error flag — only the visible text
+ * content changes. A trim that cannot shrink (already short) is left alone.
+ * @param messages - the live surface (never mutated).
+ * @param opts - the char budget; defaults to the DSH constants.
+ * @returns the pruned surface, or the input reference when nothing trimmed.
+ */
+export function pruneToolResults(
+  messages: AgentMessage[],
+  opts: { thresholdChars?: number; headChars?: number; tailChars?: number } = {},
+): AgentMessage[] {
+  const threshold = opts.thresholdChars ?? PRUNE_THRESHOLD_CHARS;
+  const head = opts.headChars ?? PRUNE_HEAD_CHARS;
+  const tail = opts.tailChars ?? PRUNE_TAIL_CHARS;
+  let changed = false;
+  const out = messages.map((msg) => {
+    if (msg.role !== 'tool' || msg.content.length <= threshold) return msg;
+    const trimmed = `${msg.content.slice(0, head)}${PRUNE_MARKER}${msg.content.slice(msg.content.length - tail)}`;
+    if (trimmed.length >= msg.content.length) return msg;
+    changed = true;
+    return { ...msg, content: trimmed };
+  });
+  return changed ? out : messages;
+}
+
+/**
  * Archive transcript: NOTHING is truncated. Written to disk before the
  * summary event lands and referenced from the summary, so the post-compact
  * model can consult exact pre-compaction details (full error text, exact
@@ -120,10 +167,25 @@ export function serializeFullConversation(messages: AgentMessage[]): string {
 }
 
 /**
+ * Options for one summary call. `systemPrompt`/`tools` replay the warm prefix
+ * (DSH: "a genuine prefix of the conversation, so only the trailing
+ * instruction and the summary output are uncached"); `maxTokens` caps the
+ * summary output (headroom reasoning tokens included).
+ */
+export interface CompactConversationOptions {
+  readonly systemPrompt?: string;
+  readonly tools?: readonly ToolDefinition[];
+  readonly maxTokens?: number;
+}
+
+/**
  * Ask the current model to summarize the conversation. The transcript is sent
  * as one serialized user message (not the raw role-played history) so the
  * summarizer request stays small; with `previousSummary` the ask switches to
- * the incremental merge prompt.
+ * the incremental merge prompt. When `opts` carries a system prompt and
+ * tools, they ride the request verbatim ahead of the transcript — the same
+ * bytes the last routed request sent — so the auxiliary call is a genuine
+ * prefix extension and the provider's cache serves the head.
  */
 export async function compactConversation(
   client: ChatProvider,
@@ -131,12 +193,16 @@ export async function compactConversation(
   previousSummary?: string,
   signal?: AbortSignal,
   onDelta?: (text: string) => void,
+  opts: CompactConversationOptions = {},
 ): Promise<string> {
   const ask =
     previousSummary !== undefined
       ? `${COMPACT_UPDATE_ASK}\n\n<previous_summary>\n${previousSummary}\n</previous_summary>`
       : COMPACT_ASK;
-  const history = serializeConversationForSummary(messages);
+  // Prune first (DSH pruner): oversized tool results are trimmed to head +
+  // marker + tail before serialization, so the summarizer sees findings, not
+  // dumps. The untruncated transcript still goes to the disk archive.
+  const history = serializeConversationForSummary(pruneToolResults(messages));
   const askMsg: UserMessage = {
     id: newId('msg'),
     ts: Date.now(),
@@ -144,7 +210,13 @@ export async function compactConversation(
     content: `${ask}\n\n<conversation>\n${history}\n</conversation>`,
   };
   let summary = '';
-  const req: ChatRequest = { messages: [askMsg], signal };
+  const req: ChatRequest = {
+    messages: [askMsg],
+    signal,
+    ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
+    ...(opts.tools !== undefined ? { tools: [...opts.tools] } : {}),
+    ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
+  };
   // The same reasoning filter the main stream uses: a summary carrying its own
   // ` thinking` block would be stored, injected into every later request, and
   // compounded by each iterative update.
@@ -208,6 +280,48 @@ export function selectRecentMessages(messages: AgentMessage[], budgetChars: numb
   return picked.reverse();
 }
 
+/**
+ * Token-priced retention (DSH `retainTokens`): walk atomic groups backwards
+ * until the accumulated estimate reaches the budget, then snap LEFT to a
+ * balanced boundary — a group is kept whole or not at all, so an assistant
+ * tool-call never lands without its results. Furniture (context fragment,
+ * prior summary, abort markers) never carries over, as in the char walk.
+ *
+ * Grouping is `groupMessages` (see `request-trim.ts`): assistant(tool_calls)
+ * plus its paired results is one group; everything else stands alone. A
+ * group that alone exceeds the budget is still kept when it is the newest
+ * one — dropping the most recent exchange would lose the task's live state,
+ * which is the one thing the summary must not be asked to rebuild.
+ * @param messages - the live surface.
+ * @param retainTokens - the token budget for the verbatim tail; `0` keeps none.
+ * @returns the retained tail, in surface order.
+ */
+export function selectRecentByTokens(messages: AgentMessage[], retainTokens: number): AgentMessage[] {
+  if (retainTokens <= 0) return [];
+  const groups = groupMessages(messages).filter((group) => {
+    const head = group[0]!;
+    if (head.role === 'user' && (isContextFragment(head) || isCompactSummary(head) || isAbortMarker(head))) return false;
+    if (head.role === 'assistant' && head.content.length === 0 && (head.toolCalls?.length ?? 0) === 0) return false;
+    return true;
+  });
+  const picked: AgentMessage[][] = [];
+  let total = 0;
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const group = groups[i]!;
+    const cost = group.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0);
+    if (total > 0 && total + cost > retainTokens) {
+      // Snap left: the newest group already exceeds the budget on its own —
+      // keep it whole (the live state), stop before the one before it.
+      if (picked.length === 0) picked.push(group);
+      break;
+    }
+    picked.push(group);
+    total += cost;
+    if (total >= retainTokens) break;
+  }
+  return picked.reverse().flat();
+}
+
 export interface CompactSessionOptions {
   client: ChatProvider;
   /** Session log to append the compaction events to (compacted in place). */
@@ -215,6 +329,25 @@ export interface CompactSessionOptions {
   /** Live model surface (== session.deriveMessages()). */
   messages: AgentMessage[];
   recentBudgetChars?: number;
+  /**
+   * Token-priced retention budget (DSH `retainTokens`): the newest tail kept
+   * verbatim, priced by the heuristic meter, snapped to a tool-pair-balanced
+   * boundary. When set it wins over `recentBudgetChars`. `0` is a maximal
+   * head reduction (the overflow-recovery shape).
+   */
+  retainTokens?: number;
+  /**
+   * Summary output cap in tokens, reasoning included (DSH `maxTokens`,
+   * defaulting to the headroom). Absent means the client's own default.
+   */
+  summaryMaxTokens?: number;
+  /**
+   * The system prompt replayed ahead of the summary request so the auxiliary
+   * call reuses the warm prefix (DSH). Absent keeps the bare-request shape.
+   */
+  systemPrompt?: string;
+  /** The tools replayed with the summary request (the last routed set). */
+  tools?: readonly ToolDefinition[];
   /** Who asked for this compaction; recorded on compaction/start. */
   trigger?: 'auto' | 'manual';
   /** Optional abort signal forwarded to the summarizer request. */
@@ -260,7 +393,11 @@ export async function compactSession(opts: CompactSessionOptions): Promise<Compa
     const previousBody = previous !== undefined ? previous.slice(COMPACT_SUMMARY_PREFIX.length).trimStart() : undefined;
     const ARCHIVE_MARK = '\n\n[对话存档]';
     const previousSummary = previousBody?.split(ARCHIVE_MARK)[0]?.trim();
-    const summary = await compactConversation(client, messages, previousSummary, opts.signal, opts.onDelta);
+    const summary = await compactConversation(client, messages, previousSummary, opts.signal, opts.onDelta, {
+      ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
+      ...(opts.tools !== undefined ? { tools: opts.tools } : {}),
+      ...(opts.summaryMaxTokens !== undefined ? { maxTokens: opts.summaryMaxTokens } : {}),
+    });
     // Full-transcript archive BEFORE the summary event: the summary points at
     // it, so the post-compact model can re-consult exact pre-compact details
     // (full errors, raw outputs) on demand instead of working from a lossy
@@ -279,7 +416,11 @@ export async function compactSession(opts: CompactSessionOptions): Promise<Compa
       const at = index.get(fragment.id);
       if (at !== undefined) keep.push(at);
     }
-    const recent = selectRecentMessages(messages, opts.recentBudgetChars ?? COMPACT_RECENT_BUDGET_CHARS);
+    // Retention: the token-priced walk wins when a policy supplied one
+    // (production); the char walk is the policy-less fallback (bare kernels).
+    const recent = opts.retainTokens !== undefined
+      ? selectRecentByTokens(messages, opts.retainTokens)
+      : selectRecentMessages(messages, opts.recentBudgetChars ?? COMPACT_RECENT_BUDGET_CHARS);
     for (const msg of recent) {
       const at = index.get(msg.id);
       if (at !== undefined) keep.push(at);

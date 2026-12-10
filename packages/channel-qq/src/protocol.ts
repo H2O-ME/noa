@@ -135,23 +135,43 @@ export class QqApi {
     return this.send(`/v2/users/${userOpenid}/messages`, opts);
   }
 
-  /** BOT 名称缓存：键是换来 token 的那对凭据的 appId（凭据换了自然重取）。 */
-  private identity: { appId: string; name: string | null } | undefined;
+  /**
+   * 主动发送（无被动窗口）：给任意对端发一条，不依赖任何入站消息。
+   * 这是 `noa send` 用的那条路；平台对主动外发严格限流，被拒时错误如实上抛。
+   */
+  async sendText(kind: 'c2c' | 'group', target: string, content: string): Promise<SentMessage[]> {
+    return kind === 'c2c'
+      ? await this.sendC2CMessage(target, { content })
+      : await this.sendGroupMessage(target, { content });
+  }
+
+  /** 主动 markdown 发送（`[标题](url)` 蓝链）；被平台拒绝时回落纯文本并留日志。 */
+  async sendMarkdown(kind: 'c2c' | 'group', target: string, markdown: string): Promise<SentMessage[]> {
+    return kind === 'c2c'
+      ? await this.sendC2CMessage(target, { content: markdown, rich: { markdown } })
+      : await this.sendGroupMessage(target, { content: markdown, rich: { markdown } });
+  }
+
+  /** 主动媒体发送：`fileInfo` 由 `uploadLocal`/`uploadMedia` 取得（场景绑定）。 */
+  async sendMedia(kind: 'c2c' | 'group', target: string, fileInfo: string): Promise<SentMessage[]> {
+    return kind === 'c2c'
+      ? await this.sendC2CMessage(target, { content: '', rich: { fileInfo } })
+      : await this.sendGroupMessage(target, { content: '', rich: { fileInfo } });
+  }
 
   /**
    * 机器人自己在 QQ 网关里的用户名（`GET /users/@me`）：取不到就给 null，调用方如实显示
-   * 「取不到」，绝不编名字。按 appId 缓存（一次运行最多问一次），并带墙钟上限——显示用的
-   * 读取不能把设置页挂住，而超时、网络失败、端点未开放都只是 null。
+   * 「取不到」，绝不编名字。带墙钟上限——显示用的读取不能把设置页挂住，而超时、
+   * 网络失败、端点未开放都只是 null。不缓存：设置页问一次就查一次，凭据换了自然
+   * 对得上；缓存键（appId）只防住「问两次」，不值得为一个只读显示多一份状态。
    */
   async botName(): Promise<string | null> {
-    const appId = this.token.currentAppId();
-    if (appId.length === 0) return null;
-    if (this.identity?.appId === appId) return this.identity.name;
+    if (this.token.currentAppId().length === 0) return null;
+    // Bounded with the shared helper rather than a hand-rolled race: the old
+    // `Promise.race` left its timer armed after a fast answer (one stray timer
+    // per call) and never cancelled the request it had abandoned.
     const read = async (): Promise<string | null> => {
       const accessToken = await this.token.get();
-      // Bounded with the shared helper rather than a hand-rolled race: the old
-      // `Promise.race` left its timer armed after a fast answer (one stray timer
-      // per call) and never cancelled the request it had abandoned.
       return await withDeadline(async (signal) => {
         const res = await this.fetchFn(`${this.baseUrl}/users/@me`, {
           headers: { Authorization: `QQBot ${accessToken}` },
@@ -162,9 +182,7 @@ export class QqApi {
         return res.ok && typeof body?.username === 'string' && body.username.length > 0 ? body.username : null;
       }, 'bot identity', IDENTITY_TIMEOUT_MS);
     };
-    const name = await read().catch(() => null);
-    this.identity = { appId, name };
-    return name;
+    return await read().catch(() => null);
   }
 
   private nextSeq(msgId: string): number {
@@ -304,6 +322,22 @@ export class QqApi {
    */
   async respondInteraction(interactionId: string): Promise<void> {
     await this.request(`/interactions/${interactionId}`, { code: 0 });
+  }
+
+  /**
+   * 输入提示（Hermes `send_typing`）：`msg_type 6` 弹「对方正在输入…」60 秒。
+   * 只对单聊有效，调用方按 ~50s 防抖。失败如实上抛——调用方决定吞还是报
+   * （Hermes 是吞：typing 是装饰，失败不应挡住任何正事）。
+   * @param userOpenid - 单聊对端的 user_openid。
+   * @param msgId - 最近一条入站消息 id（addressed 到那条消息的窗口）。
+   */
+  async sendTyping(userOpenid: string, msgId: string): Promise<void> {
+    await this.request(`/v2/users/${userOpenid}/messages`, {
+      msg_type: 6,
+      msg_id: msgId,
+      input_notify: { input_type: 1, input_second: 60 },
+      msg_seq: this.nextSeq(msgId),
+    });
   }
 
   /**

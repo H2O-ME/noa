@@ -9,6 +9,7 @@
  * declares `inject` and reads it.
  */
 import {
+  cronFire as cronFireKey,
   embeddings as embeddingsKey,
   executionEnvironment as executionEnvironmentKey,
   modelControl as modelControlKey,
@@ -18,6 +19,7 @@ import {
   sessions as sessionsKey,
   tools as toolsKey,
   transcription as transcriptionKey,
+  type CronFireSink,
   type EmbeddingClient,
   type ExecutionEnvironment,
   type ModelControl,
@@ -165,6 +167,31 @@ export function pricingProvider(table: PricingTable | undefined): Plugin | undef
     },
     apply: (ctx): void => {
       ctx.provide(pricingKey, table);
+    },
+  };
+}
+
+/**
+ * The cron fire seam, published only when the surface can deliver a fire to a
+ * peer (the QQ channel). Conditionally provided for the same reason as the
+ * clients above: the cron plugin reads it with `ctx.get`, and "this assembly
+ * has no clock that reaches a chat" must be an ABSENT SERVICE so the plugin
+ * can refuse honestly instead of taking schedules it can never fire.
+ * @param sink - how a fire reaches its peer, or undefined.
+ * @returns the provider plugin, or undefined when there is nothing to provide.
+ */
+export function cronFireProvider(sink: CronFireSink | undefined): Plugin | undefined {
+  if (sink === undefined) return undefined;
+  return {
+    name: 'cron-fire',
+    description: 'How a cron fire reaches its peer (surface-supplied delivery seat).',
+    manifest: {
+      title: '定时触发',
+      description: '定时任务的触发方式：把到点的提示词送进对端会话并回帖（界面接上后可用）。',
+      tier: 'core',
+    },
+    apply: (ctx): void => {
+      ctx.provide(cronFireKey, sink);
     },
   };
 }

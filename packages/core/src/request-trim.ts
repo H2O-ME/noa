@@ -11,11 +11,37 @@ import type { AgentMessage, ToolResultMessage } from './types.js';
  * carrying tool_calls plus its paired tool result messages succeed or fail
  * together, so a batch of two parallel calls can never be sliced into an
  * orphaned `tool` message without its assistant call.
+ *
+ * ## Cache discipline (DSH / ZCode alignment)
+ *
+ * Both references refuse speculative per-request edits: DSH does no
+ * request-level trimming at all (only trigger-gated durable replacements),
+ * and ZCode ships microcompact OFF by default because placeholdering old
+ * tool bodies busts the prefix cache on every turn. Noa keeps the two
+ * functions but gates them: `trimRequestMessages` with no options is now a
+ * NO-OP (returns the input reference), and the assembly passes an explicit
+ * policy — snip only when the request image is still over the pressure
+ * threshold after pruner+summary, micro only as an idle/near-threshold
+ * clear. The functions themselves are unchanged and stay unit-tested.
  */
 
 export const SNIP_MAX_GROUPS = 50;
 export const SNIP_KEEP_HEAD_GROUPS = 3;
 export const MICRO_KEEP_RECENT_TOOL_GROUPS = 3;
+
+/**
+ * The assembly policy for one request. Both layers are opt-in per request:
+ * `snip` omits whole middle groups when the group count exceeds the budget;
+ * `micro` placeholders older tool-result bodies, keeping the newest N.
+ * Absent means that layer does not run — the default (see header).
+ */
+export interface TrimPolicy {
+  readonly snip?: boolean;
+  readonly micro?: boolean;
+  readonly maxGroups?: number;
+  readonly keepHeadGroups?: number;
+  readonly keepRecentToolGroups?: number;
+}
 
 /** Placeholder that replaces an aged tool result's body (call shape kept). */
 export const MICRO_RESULT_PLACEHOLDER = '[Earlier tool result compacted. Re-run if needed.]';
@@ -161,13 +187,20 @@ export function microMessages(messages: AgentMessage[], opts: MicroOptions = {})
  * returned when neither layer fires (matches `snipMessages === messages` and
  * `microMessages === messages` standalone guarantees).
  */
-export function trimRequestMessages(messages: AgentMessage[]): AgentMessage[] {
+export function trimRequestMessages(messages: AgentMessage[], policy: TrimPolicy = {}): AgentMessage[] {
+  // Cache discipline: with no policy the request goes out byte-identical —
+  // the prefix cache survives. The assembly opts a layer in only when the
+  // pressure arithmetic says the request needs it (see module header).
+  if (policy.snip !== true && policy.micro !== true) return messages;
+  const maxGroups = policy.maxGroups ?? SNIP_MAX_GROUPS;
+  const keepHead = policy.keepHeadGroups ?? SNIP_KEEP_HEAD_GROUPS;
+  const keepRecent = policy.keepRecentToolGroups ?? MICRO_KEEP_RECENT_TOOL_GROUPS;
   const groups = groupMessages(messages);
   let afterSnip: AgentMessage[];
   let groupsForMicro: AgentMessage[][];
-  if (groups.length > SNIP_MAX_GROUPS) {
-    const keepTail = SNIP_MAX_GROUPS - SNIP_KEEP_HEAD_GROUPS - 1;
-    const omitted = groups.length - SNIP_KEEP_HEAD_GROUPS - keepTail;
+  if (policy.snip === true && groups.length > maxGroups) {
+    const keepTail = maxGroups - keepHead - 1;
+    const omitted = groups.length - keepHead - keepTail;
     const marker: AgentMessage = {
       id: `msg_snip_${omitted}_${groups.length}`,
       ts: 0,
@@ -175,7 +208,7 @@ export function trimRequestMessages(messages: AgentMessage[]): AgentMessage[] {
       content: `${SNIP_OMITTED_MARKER_PREFIX}${omitted} message groups omitted]`,
     };
     groupsForMicro = [
-      ...groups.slice(0, SNIP_KEEP_HEAD_GROUPS),
+      ...groups.slice(0, keepHead),
       [marker],
       ...groups.slice(groups.length - keepTail),
     ];
@@ -184,5 +217,6 @@ export function trimRequestMessages(messages: AgentMessage[]): AgentMessage[] {
     afterSnip = messages;
     groupsForMicro = groups;
   }
-  return applyMicro(groupsForMicro, MICRO_KEEP_RECENT_TOOL_GROUPS, afterSnip);
+  if (policy.micro !== true) return afterSnip;
+  return applyMicro(groupsForMicro, keepRecent, afterSnip);
 }

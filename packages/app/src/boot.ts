@@ -17,8 +17,9 @@
  *    boundaries (the same reason `nova exec` sets it).
  */
 import os from 'node:os';
-import type { ChatProvider, ModelCatalogPort } from '@noa/core';
+import type { ChatProvider, CronFireSink, ModelCatalogPort } from '@noa/core';
 import { createAgentKernel, createLlmReviewer, type CallReviewer, type Kernel } from '@noa/plugins';
+import { runningQqBotChannel } from '@noa/channel-qq';
 import { loadConfig, type Config } from './config.js';
 import { readPluginEntries } from './config-read.js';
 import { readPluginEntryConfig, modelDefaultsPort, setPluginEntry, setSkillEnabled } from './config-write.js';
@@ -98,6 +99,24 @@ export async function bootKernel(opts: BootOptions): Promise<Kernel> {
   // here keeps the per-request capability lookup off the disk and off the network
   // — that lookup runs while a turn is being assembled.
   const catalog = await buildCatalog(opts, notice);
+  // The cron fire sink: fires go through the LIVE channel's inbound handler
+  // (brain + reply seat + held answers) — the plugin publishes the channel
+  // via `runningQqBotChannel()`, read live per fire because the row can be
+  // switched off and back on. No channel = no sink = the cron tool refuses.
+  const cronSink: CronFireSink = {
+    fire: async (prompt, peerId) => {
+      const channel = runningQqBotChannel();
+      if (channel === undefined) throw new Error('qqbot channel is not running');
+      const ran = await channel.fireCron(prompt, peerId);
+      if (!ran) throw new Error('qqbot channel is closed');
+      return '';
+    },
+    homePeer: () => {
+      const channel = runningQqBotChannel();
+      return channel?.homePeer();
+    },
+    log: (line) => notice(line),
+  };
   return await createAgentKernel({
     rootDir: opts.rootDir,
     provider,
@@ -117,6 +136,8 @@ export async function bootKernel(opts: BootOptions): Promise<Kernel> {
     // 嵌入式调用）就没有目录可列 —— 缺省比编一个空的目录诚实。
     ...(catalog === undefined ? {} : { modelCatalog: catalog }),
     modelDefaults: modelDefaultsPort(homedir),
+    // The cron clock seat: fires go through the live QQ channel (see above).
+    cronSink,
     // The anchor for bare module specs in `plugins.entries`: this app's own
     // module URL, because the packages it ships are siblings of THIS executable.
     appModulesUrl: import.meta.url,
@@ -147,6 +168,7 @@ export function toKernelConfig(config: Config): {
   userInstructions?: string;
   maxTurns?: number;
   autoCompactTokenLimit?: number;
+  autoCompactHeadroomTokens?: number;
   projectDocMaxTokens?: number;
   plugins?: { entries: readonly { id: string; enabled?: boolean; config?: unknown }[] };
   skillsDisable?: readonly string[];
@@ -157,6 +179,9 @@ export function toKernelConfig(config: Config): {
     ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : {}),
     ...(config.autoCompactTokenLimit !== undefined
       ? { autoCompactTokenLimit: config.autoCompactTokenLimit }
+      : {}),
+    ...(config.autoCompactHeadroomTokens !== undefined
+      ? { autoCompactHeadroomTokens: config.autoCompactHeadroomTokens }
       : {}),
     ...(config.projectDocMaxTokens !== undefined ? { projectDocMaxTokens: config.projectDocMaxTokens } : {}),
     plugins: { entries: config.plugins?.entries ?? [] },
@@ -202,9 +227,11 @@ async function buildCatalog(
   if (typeof baseURL !== 'string' || baseURL.length === 0) return undefined;
   const modelsDev = await loadModelsDev({ homedir: opts.homedir, log: notice });
   const declared = provider?.inputModalities;
+  const declaredWindow = provider?.contextWindow;
   return modelCatalogPort(baseURL, {
     modelsDev,
     ...(declared === undefined ? {} : { inputModalities: declared }),
+    ...(declaredWindow === undefined ? {} : { contextWindow: declaredWindow }),
     log: notice,
   });
 }

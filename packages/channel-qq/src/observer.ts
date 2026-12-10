@@ -17,6 +17,11 @@ import type { TurnObserver } from './turn.js';
 /** 观察者要用到的那几件事实（与 `PeerTurnDeps` 的交集，避免整份依赖拖进来）。 */
 export interface TurnObserverDeps {
   notify: (peer: Peer, text: string) => void;
+  /**
+   * Typing seat (Hermes `send_typing`): fired on tool starts so a long run
+   * keeps the platform's "正在输入…" (60s) alive. Debounced by the channel.
+   */
+  typing?: (peerId: string) => void;
 }
 
 /**
@@ -28,7 +33,12 @@ export interface TurnObserverDeps {
 export function turnObserver(peer: Peer, deps: TurnObserverDeps): TurnObserver {
   const relay = new ProgressRelay({ send: (line) => { deps.notify(peer, line); } });
   return {
-    tool: (name) => { relay.tool(name); },
+    tool: (name) => {
+      relay.tool(name);
+      // Keep the typing bubble alive through long tool chains (Hermes does
+      // the same from its turn loop); the channel debounces to ~50s.
+      try { deps.typing?.(peer.peerId); } catch { /* typing is decorative */ }
+    },
     text: (body) => { relay.text(body); },
   };
 }

@@ -167,6 +167,11 @@ export class OpenAICompatClient implements ChatProvider {
     return this.config.model;
   }
 
+  /** The configured output cap, for the compaction pressure policy. */
+  get maxTokens(): number | undefined {
+    return this.config.maxTokens;
+  }
+
   setModel(model: string): void {
     this.config.model = model;
   }
@@ -575,7 +580,11 @@ export class OpenAICompatClient implements ChatProvider {
     // Sampling knobs are CLIENT properties (see `setEndpoint`), so they are read
     // live; the endpoint identity comes from the frozen target above.
     if (this.config.temperature !== undefined) body['temperature'] = this.config.temperature;
-    if (this.config.maxTokens !== undefined) body['max_tokens'] = this.config.maxTokens;
+    // A per-request cap (the compaction summarizer) overrides the client's
+    // configured one for this request only — the client object is shared, so
+    // mutating it would leak the summarizer's cap into the loop's next turn.
+    if (req.maxTokens !== undefined) body['max_tokens'] = req.maxTokens;
+    else if (this.config.maxTokens !== undefined) body['max_tokens'] = this.config.maxTokens;
     if (target.sessionId !== undefined) {
       // OpenAI documents 64 chars as the prompt_cache_key budget.
       body['prompt_cache_key'] = [...target.sessionId].slice(0, 64).join('');

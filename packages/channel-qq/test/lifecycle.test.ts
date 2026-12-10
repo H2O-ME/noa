@@ -23,7 +23,7 @@ class FakeSocket implements GatewaySocket {
   sent: string[] = [];
   closed = 0;
   private messageCb: ((data: string) => void) | undefined;
-  private closeCb: ((hadError: boolean) => void) | undefined;
+  private closeCb: ((info: { code?: number; reason?: string }) => void) | undefined;
 
   send(data: string): void {
     this.sent.push(data);
@@ -31,14 +31,14 @@ class FakeSocket implements GatewaySocket {
 
   close(): void {
     this.closed += 1;
-    this.closeCb?.(false);
+    this.closeCb?.({});
   }
 
   onMessage(cb: (data: string) => void): void {
     this.messageCb = cb;
   }
 
-  onClose(cb: (hadError: boolean) => void): void {
+  onClose(cb: (info: { code?: number; reason?: string }) => void): void {
     this.closeCb = cb;
   }
 
@@ -52,8 +52,8 @@ class FakeSocket implements GatewaySocket {
   }
 
   /** The server dropped us, without `close()` having been called. */
-  drop(): void {
-    this.closeCb?.(false);
+  drop(code?: number): void {
+    this.closeCb?.(code === undefined ? {} : { code });
   }
 }
 
@@ -462,7 +462,7 @@ describe('QqBotChannel lifecycle', () => {
       brain: () => Promise.resolve('reply'),
       fetchFn: async (url) => {
         if (String(url).includes('/getAppAccessToken')) return jsonResponse(200, { access_token: 't', expires_in: 7200 });
-        if (String(url).includes('/gateway/bot')) return jsonResponse(200, { url: 'wss://gateway.test' });
+        if (String(url).includes('/gateway')) return jsonResponse(200, { url: 'wss://gateway.test' });
         return jsonResponse(200, { id: 'out-1' });
       },
       socketFactory: async () => socket,
@@ -524,7 +524,7 @@ describe('QqBotChannel lifecycle', () => {
         brain: () => Promise.resolve('reply'),
         fetchFn: async (url) => {
           if (String(url).includes('/getAppAccessToken')) return jsonResponse(200, { access_token: 't', expires_in: 7200 });
-          if (String(url).includes('/gateway/bot')) {
+          if (String(url).includes('/gateway')) {
             lookups += 1;
             if (lookups === 1) throw new TypeError('fetch failed');
             return jsonResponse(200, { url: 'wss://gateway.test' });
@@ -558,7 +558,7 @@ describe('QqBotChannel lifecycle', () => {
       brain: () => Promise.resolve('reply'),
       fetchFn: async (url) => {
         if (String(url).includes('/getAppAccessToken')) return jsonResponse(200, { access_token: 't', expires_in: 7200 });
-        if (String(url).includes('/gateway/bot')) return jsonResponse(200, { url: 'wss://gateway.test' });
+        if (String(url).includes('/gateway')) return jsonResponse(200, { url: 'wss://gateway.test' });
         // A 2xx with no id is not a delivered message.
         return jsonResponse(200, {});
       },
@@ -579,3 +579,78 @@ describe('QqBotChannel lifecycle', () => {
 });
 
 
+
+describe('QqGateway close-code recovery', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeGateway(sockets: FakeSocket[], logs: string[]) {
+    const token = new AccessTokenManager('app', 'secret', async () => jsonResponse(200, { access_token: 't', expires_in: 7200 }));
+    return {
+      token,
+      gateway: new QqGateway({
+        appId: 'app',
+        token,
+        resolveGatewayUrl: async () => 'wss://gateway.test',
+        socketFactory: async () => {
+          const socket = sockets.shift();
+          if (socket === undefined) throw new Error('no more fake sockets');
+          return socket;
+        },
+        onDispatch: () => undefined,
+        onLog: (line) => logs.push(line),
+      }),
+    };
+  }
+
+  it('stops for good on a fatal close code (4012 invalid intents)', async () => {
+    const logs: string[] = [];
+    const { gateway } = makeGateway([new FakeSocket()], logs);
+    await gateway.begin();
+    await vi.advanceTimersByTimeAsync(1);
+    const socket = gateway as unknown as { handleClose: (c: number | undefined, r: string) => Promise<void> };
+    await socket.handleClose(4012, 'test');
+    expect(logs.some((line) => line.includes('4012'))).toBe(true);
+    expect(gateway.currentState).toBe('closed');
+    gateway.close();
+  });
+
+  it('clears the session on 4009 so the next dial re-identifies', async () => {
+    const logs: string[] = [];
+    const first = new FakeSocket();
+    const second = new FakeSocket();
+    const { gateway } = makeGateway([first, second], logs);
+    await gateway.begin();
+    await vi.advanceTimersByTimeAsync(1);
+    first.emit(HELLO);
+    await vi.advanceTimersByTimeAsync(0);
+    first.emit(READY);
+    expect(gateway.currentState).toBe('ready');
+
+    first.drop(4009);
+    await vi.advanceTimersByTimeAsync(2_000);
+    second.emit(HELLO);
+    await vi.advanceTimersByTimeAsync(0);
+    // The second socket gets a fresh HELLO-driven Identify (op 2), not a Resume (op 6).
+    const frames = second.sent.map((raw) => JSON.parse(raw) as { op: number });
+    expect(frames.some((frame) => frame.op === 2)).toBe(true);
+    expect(frames.some((frame) => frame.op === 6)).toBe(false);
+    gateway.close();
+  });
+
+  it('invalidates the token cache on 4004', async () => {
+    const logs: string[] = [];
+    const { gateway, token } = makeGateway([new FakeSocket(), new FakeSocket()], logs);
+    await gateway.begin();
+    await vi.advanceTimersByTimeAsync(1);
+    const spy = vi.spyOn(token, 'invalidate');
+    const socket = gateway as unknown as { handleClose: (c: number | undefined, r: string) => Promise<void> };
+    void socket.handleClose(4004, 'test');
+    expect(spy).toHaveBeenCalledTimes(1);
+    gateway.close();
+  });
+});

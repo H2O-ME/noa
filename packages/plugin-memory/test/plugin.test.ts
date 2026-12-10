@@ -298,3 +298,34 @@ describe('hybrid ranking', () => {
     expect(await toolOf(host, RECALL_TOOL).execute({ query: '部署' }, callCtx())).toContain('生产环境在 cn-north');
   });
 });
+
+describe('light memory review', () => {
+  it('parses proposals and drops malformed rows', async () => {
+    const { parseReviewProposals } = await import('../src/index.js');
+    expect(parseReviewProposals('前言 [{"target":"user","content":"用户喜欢深色模式"},{"target":"x","content":"ok"}] 后言'))
+      .toEqual([
+        { target: 'user', content: '用户喜欢深色模式' },
+      ]);
+    expect(parseReviewProposals('没有数组')).toEqual([]);
+    expect(parseReviewProposals('[{"content":"ab"}]')).toEqual([]);
+  });
+
+  it('writes proposals into the bounded store via a forked call', async () => {
+    const { MemoryStore } = await import('../src/store.js');
+    const { runMemoryReview } = await import('../src/index.js');
+    const store = new MemoryStore(undefined, { memory: 2000, user: 1200 });
+    const provider = {
+      stream: async function* () {
+        yield { type: 'text_delta' as const, text: '[{"target":"user","content":"用户偏好简短回答"}]' };
+        yield { type: 'finish' as const };
+      },
+    };
+    const written = await runMemoryReview({
+      provider: provider as never,
+      messages: [{ id: 'm1', ts: 1, role: 'user', content: '以后回答短一点' } as never],
+      store,
+    });
+    expect(written).toEqual([{ target: 'user', content: '用户偏好简短回答' }]);
+    expect(await store.load('user')).toContain('用户偏好简短回答');
+  });
+});

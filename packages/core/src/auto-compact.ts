@@ -1,5 +1,6 @@
-import type { AgentHooks, AgentMessage, ChatRequest, ToolDefinition, Usage } from './types.js';
+import type { AgentHooks, AgentMessage, ChatRequest, Usage } from './types.js';
 import { estimateMessageTokens } from './estimate.js';
+import { toolImageTokens } from './compact-policy.js';
 
 /**
  * Unified auto-compaction gate shared by every runner (repl / exec / bot).
@@ -20,27 +21,9 @@ import { estimateMessageTokens } from './estimate.js';
  */
 
 /**
- * Tool schemas are registered once and immutable thereafter, so their token
- * price never changes. Cache per tool object (WeakMap — a rebuilt host's new
- * tool objects reprice, old ones are collectable): without this, exec's
- * per-request gate re-stringifies and re-tokenizes every schema on every
- * request, twice per turn on compact checks — quadratic over a long run.
- */
-const toolTokenCache = new WeakMap<ToolDefinition, number>();
-
-function toolImageTokens(tool: ToolDefinition): number {
-  let tokens = toolTokenCache.get(tool);
-  if (tokens === undefined) {
-    tokens = estimateMessageTokens({
-      role: 'system',
-      id: '',
-      ts: 0,
-      content: `${tool.name} ${tool.description} ${JSON.stringify(tool.parameters)}`,
-    });
-    toolTokenCache.set(tool, tokens);
-  }
-  return tokens;
-}
+ * Tool-schema pricing lives in `compact-policy.ts` now that the pressure
+ * policy owns it too — one cached meter for every gate, instead of two
+ * WeakMaps pricing the same schemas differently.
 
 /** Price the whole outgoing request image with the heuristic token meter. */
 export function requestImageTokens(req: ChatRequest): number {
@@ -84,7 +67,13 @@ export function shouldCompactBefore(input: PreflightInput): boolean {
 
 export interface WrapAutoCompactOptions {
   enabled: boolean;
-  limit: number;
+  /**
+   * The trigger threshold in prompt tokens. Read LIVE (a function), not
+   * captured once: the window/policy resolves per session open, and a model
+   * switch re-resolves it — a captured number would keep gating against the
+   * old model's window after `/model`.
+   */
+  limit: () => number | undefined;
   /** Compact the live surface; the callback splices `messages` in place. */
   compact: (messages: AgentMessage[]) => Promise<void>;
   onError: (err: unknown) => void;
@@ -131,6 +120,8 @@ export function wrapAutoCompact(hooks: AgentHooks, opts: WrapAutoCompactOptions)
   hooks.beforeLLMCall = async (req) => {
     const next = inner === undefined ? req : await inner(req);
     if (compacting || fused) return next;
+    const limit = opts.limit();
+    if (limit === undefined) return next;
     // In-place compaction contract: the hook chain must hand back the SAME
     // messages array object runAgent passed in, so the splice below reaches
     // the live log. A plugin hook that clones `req.messages` would compact a
@@ -146,16 +137,16 @@ export function wrapAutoCompact(hooks: AgentHooks, opts: WrapAutoCompactOptions)
       );
       return next;
     }
-    if (requestImageTokens(next) <= opts.limit) return next;
+    if (requestImageTokens(next) <= limit) return next;
     compacting = true;
     try {
       await opts.compact(next.messages);
       const after = requestImageTokens(next);
-      if (after > opts.limit) {
+      if (after > limit) {
         fused = true;
         opts.onWarn(
           'compact_fused',
-          `压缩后仍约 ${after} tok 超阈值 ${opts.limit} tok（保留片段+工具 schema 构成下限）：本次任务停用自动压缩，后续请求可能超窗，可考虑调大 autoCompactTokenLimit`,
+          `压缩后仍约 ${after} tok 超阈值 ${limit} tok（保留片段+工具 schema 构成下限）：本次任务停用自动压缩，后续请求可能超窗，可考虑调大 autoCompactTokenLimit`,
         );
       }
     } catch (err) {

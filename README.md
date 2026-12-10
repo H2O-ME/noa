@@ -130,7 +130,7 @@ Noa 的提示词是**产品自己的**，住在 `packages/app/src/prompt.ts`（�
 
 ## 记忆
 
-`@noa/plugin-memory`（advanced 档，起始配置里**默认开**——常驻 agent 的连续性就是它的意义）。手写的轻量记忆：**没有服务、没有数据库、没有向量库、没有后台自动固化**，只有两个 markdown 文件加一个可丢弃的 JSON 索引。
+`@noa/plugin-memory`（advanced 档，起始配置里**默认开**——常驻 agent 的连续性就是它的意义）。手写的轻量记忆：**没有数据库、没有向量库**，只有两个 markdown 文件加一个可丢弃的 JSON 索引。另有一个**轻量 review**（Hermes 的 `memory_review` 形状）：每 10 次自然轮次结束触发一次后台分叉调用，把学到的持久事实提炼出来、只写进这同一个受限存储（`reviewEveryNTurns: 0` 关闭）；它不调工具、不改世界、失败只记一行日志，绝不拖慢回复。
 
 **策展记忆**（模型显式写入，整块注入 system prompt）：
 
@@ -182,6 +182,7 @@ Noa 的提示词是**产品自己的**，住在 `packages/app/src/prompt.ts`（�
 | `noa --check` | 只做启动检查，按通道行的真实状态报告后退出 |
 | `noa --check --json` | 同上，JSON 输出（给 systemd / 服务管理器读） |
 | `--workspace <dir>` | 指定工作区（覆盖配置里的 `workspace`） |
+| `noa send --type c2c|group --target <openid> [--content <text>|--content-file <path>] [--format markdown] [--image|--video|--voice|--file <path>]` | 主动发一条消息（文本 / Markdown 蓝链 / 图片 / 视频 / 文件），成功时打印平台返回的消息 id；凭据用 `--app-id/--secret` 或回落配置里的 QQ 行 |
 
 ## 通道能力
 
@@ -194,9 +195,40 @@ Noa 的提示词是**产品自己的**，住在 `packages/app/src/prompt.ts`（�
 - **富交互**：markdown、按钮、审批卡、富媒体（图片 / 文件分片上传）。
 - **入站媒体**：图片直接进会话（下载后走内核的图片管线：嗅探类型、内容寻址、8MB 上限）；语音优先用平台自带的 `asr_refer_text`，否则下载后转写（配了 `sttModel` 才转，否则答「未配置转写」）。
 - **用量读数**：`/usage` 报本会话累计 token（含缓存命中/未命中），配了 `pricing` 再给出估算成本。
-- **健壮性**：连续三次「连上不到 5 秒就断」判为配置/权限问题并给出可操作提示；消息去重带 TTL，且 TTL 由最长的被动回复窗口（单聊 55 分钟）**推导**而来，不是另写一个常数——平台重连后重放的是它自己窗口内的消息，TTL 比窗口短就会把重放当成新消息再跑一整轮（重复的 token 与副作用）。
+- **健壮性**：连续三次「连上不到 5 秒就断」判为配置/权限问题并给出可操作提示；网关恢复按关闭码分流（Hermes 表）：4004 失效 token 后重连、4008 等 60 秒、4006/4007/4009/49xx 清会话重新 Identify（不重启进程）、4010–4014/4912–4915 等致命码直接停并说清要去开放平台查什么；心跳按服务端间隔的 80% 发、ACK 预算 `max(2.5×, 60s)`；休眠唤醒（墙钟跳 300 秒以上）重置退避。消息去重带 TTL，且 TTL 由最长的被动回复窗口（单聊 55 分钟）**推导**而来，不是另写一个常数——平台重连后重放的是它自己窗口内的消息，TTL 比窗口短就会把重放当成新消息再跑一整轮（重复的 token 与副作用）。
+- **收件水位与附件即时下载**：每条入站私聊先原子认领（24 小时持久水位，进程重启仍去重，同一条只触发一轮），再把一行 JSON 追加落盘到 `~/.noa/cache/qqbot/inbox.jsonl`（含发送者 openid、正文、消息 id、时间、附件信息）；附件 URL 会过期，收到后立即下载到 `cache/qqbot/inbound/` 并把本地路径记进记录，语音的 `asr_refer_text` / `voice_wav_url` 一并保存；下载失败只记 `downloadError`，消息照常成轮。
+- **输入提示与媒体降级**：C2C 私聊收到消息与每个工具开始时触发平台输入提示（60 秒有效，50 秒防抖，失败静默）；URL 媒体上传失败时正文改以纯文本链接发出；配文不能骑在媒体气泡里（平台只渲染 media 字段），配文先单独发一条文本、媒体裸发；语音只接受 silk，`noa send --voice` 对 mp3/wav 联网前直接拒绝（不内置转码，如实拒绝）。
 - **发不出去的结论不会消失**：一轮跑得比被动窗口还长时，结论在平台那边没有任何合法出口。它会被**寄存**，等这个对端下一条消息把窗口带回来再补发，并在正文前加一行「（上一轮的结论，当时没发出去）」。只有跑完一轮的成果走这条路——遥控指令的答复（`/status` 之类）一条命令就能重新问，空答复是「无话可说」，两者都不寄存。
 - **斜杠命令**：复用内核命令目录（与本地 NovaAgent 的命令 runner 同一实现），插件注册的命令无需重启即可用。
+
+## 上下文压力与压缩
+
+自动压缩的阈值由**窗口公式**决定（DSH 的形状，ZCode 的保留规则）：
+
+```
+O = provider.maxTokens（配了）或 min(目录maxOutput ?? 32000, max(21000, 8% × W))
+threshold = min(W × 0.8, W − O − 65536)
+retain    = (W − O) × 0.16
+```
+
+- 窗口权威是 models.dev 的 `limit.context`（2/3 多数投票）经目录端口给出；手写覆盖在 `provider.contextWindow`，per-field 优先于目录。
+- `autoCompactTokenLimit`（显式 prompt-token 上限）仍然**优先于公式**；`autoCompactHeadroomTokens` 调 headroom（默认 65536）。
+- **不知道窗口时不编阈值**：启动日志警告一次，阈值闸门站下，只靠端点超窗恢复兜底——端点返回 overflow 时会话做一次最大压缩（保留 0）再重试一次。
+- 压缩本身三步（DSH 序）：先剪大工具结果（8192/4096/1024）；摘要调用复用 system prompt + 工具表前缀（缓存友好），输出上限 = headroom；按 token 尾巴保留（分组平衡，最新一组整组保留）。
+- 每请求 trim（snip/micro）只在接近阈值时启用；远离阈值时请求体逐字节不变，缓存前缀不失效。
+- 失败对用户只说**分类后的固定句**（`/ai` failure.ts：配额/限流/超窗/鉴权/模型不存在/网络/超时/协议/空响应），上游正文永不回显到聊天。
+
+## 定时任务（cron）
+
+`cron` 工具 + `/cron` 命令（`list` / `add "<表达式>" "<提示词>"` / `remove <id>` / `fire <id>`）：五段式 cron 表达式（分 时 日 月 周，支持 `*`、列表、范围、步进，周日 0/7 通用；dom/dow 双限时任一命中即触发，Vixie 规则）。计划存 `~/.noa/cron.json`，触发时把提示词送进对端会话走正常回合（同一审批门、同一出站账本，窗口关了就寄存结论）。错过触发只补一次、绝不风暴；没有对端可投时记一行日志跳过，不静默丢弃。调度器是 `cron` 行的 fiber（关行即停表），触发座位是容器服务 `cron-fire`，由界面提供。
+
+## QQ 通道验收与托管（实况）
+
+- **轮询间隔：无**。入站是 WebSocket 网关推送，不是轮询；本机代码不做任何定时拉取。
+- **托管方式**：`deploy/noa.service`，`Restart=always`、`RestartSec=5`、`StartLimitBurst=5`（120 秒窗口内最多重启 5 次，超限停下等运维——避免网关重连风暴时无限猛撞）、`WantedBy=multi-user.target` 开机自启；更新走 `noa-update.timer` 每 5 分钟 `ff-only` 拉取（push 到 master 即部署，推之前先跑全门禁）。
+- **凭据存放**：`~/.noa/config.json` 里 QQ 行的 `appId` / `clientSecret`（可用 `{env:NAME}` 引用展开）；服务器上密钥环境放 `/opt/noa/noa.env`（仓库外、unit 的 `EnvironmentFile`，`-` 前缀表示缺失不算启动失败）；`noa send --app-id/--secret` 临时覆盖，不落盘。
+- **已通（单测覆盖，假 socket/假 fetch）**：READY 后才报 running；Hello→Identify（intents 四位全集）/Resume；4004/4008/4009/致命码四路恢复；心跳 80% 与 ACK 预算；收件落盘+认领水位+附件即时下载；文本/markdown/图片/文件四条发送路径（成败以平台返回 id 为准）；typing 防抖；进程内不重启恢复（杀网关重新 Identify）。
+- **本地无法验证、须真实凭据在服务器上确认**：机器人名出现在启动日志（READY 后 /users/@me 读数）、真实私聊数秒内回复、Markdown 蓝链渲染、视频文件实体发送。本机不做 SSH 到服务器（用户禁令），验证靠贴回的日志或在服务器上直接跑 `noa --check` / `noa send` 后回贴 id。
 
 ## 部署与自动更新
 

@@ -38,6 +38,7 @@ import {
 } from '@noa/core';
 import { runCommandText } from '@noa/plugins';
 import { BindingsStore } from './bindings.js';
+import { QqInbox } from './inbox.js';
 import { QqOutbox } from './outbox.js';
 import { localMediaInText, mediaTypeOf } from './media.js';
 import { registerSendFileTool } from './send-file-tool.js';
@@ -115,6 +116,11 @@ export const plugin: Plugin<QqBotPluginConfig> = {
     // browser's, so the WebUI switcher lists them; only this state file stays
     // channel-scoped.
     const bindings = new BindingsStore(path.join(sessionsRoot(), 'qqbot', 'bindings.json'));
+    // The durable inbox (see `inbox.ts`): claimed before processing, one line
+    // per message, attachments downloaded on receipt. Loaded eagerly like the
+    // bindings — the first inbound message must not race a disk read.
+    const inbox = new QqInbox({ log: (line) => ctx.log('warn', line) });
+    void inbox.load().catch(() => undefined);
 
     // The one way anything goes OUT (see `outbox.ts`). Late-bound to the channel
     // through `live`, because the channel is built after the orchestrator that
@@ -210,6 +216,11 @@ export const plugin: Plugin<QqBotPluginConfig> = {
         });
         if (!result.ok) throw new Error(result.reason ?? '发送未完成');
       },
+      // Typing seat: the live channel owns the token + last msg_id; read live
+      // because the channel is late-bound (see the outbox construction).
+      typing: (peerId) => {
+        live?.typing(peerId);
+      },
       canAskUser: () => true,
     });
     ctx.effect(() => () => turns.dispose(), 'qqbot peer turns');
@@ -238,6 +249,9 @@ export const plugin: Plugin<QqBotPluginConfig> = {
       // Both entry points go through the SAME guard, so authorization cannot be
       // enforced on one path and forgotten on the other.
       brain: guarded,
+      // The durable inbox: claimed before processing, one line per message,
+      // attachments downloaded on receipt (the CDN URL expires fast).
+      inbox,
       // 遥控指令走串行队列**之外**的旁路：一轮可能停在审批上等人回答，而答复要排队的话
       // 就会永远排在自己所等的那一轮后面（死锁）。`claim` 用同一个纯解析器判定，
       // 且只放行**读与解阻塞**那几条（见 `remoteBypassesQueue`）：提档也算解阻塞——
@@ -260,6 +274,8 @@ export const plugin: Plugin<QqBotPluginConfig> = {
       // 跑过 bash、写过文件，打断等于把已经发生的副作用留在原地却不再解释它们。真要
       // 立刻停下，`/stop` 是点名的那条路（它走旁路，仍落在 `AgentSession.abort()`）。
       interject: (turn, peer) => turns.interject(turn, peer),
+      // The cron home channel: the most recent chat, read live off the pool.
+      homePeer: () => turns.homePeer(),
       // 语音转写：容器里有就接上，没有就缺省（语音消息降级为「未配置转写」）。
       // `get` 而不是 `must`：未配置 `sttModel` 是受支持的状态，不是启动失败。
       ...(() => {

@@ -54,7 +54,7 @@ function makeChannel(
       if (String(url).includes('/getAppAccessToken')) {
         return jsonResponse(200, { access_token: 't', expires_in: 7200 });
       }
-      if (String(url).includes('/gateway/bot')) {
+      if (String(url).includes('/gateway')) {
         return jsonResponse(200, { url: 'wss://gateway.test' });
       }
       if (String(url).includes('/users/@me')) {
@@ -140,9 +140,9 @@ describe('createQqBotChannel', () => {
     // The basis is THIS RUN: the counters live in the process and a restart
     // starts over, which is why the page must say 本次运行 rather than 共.
     expect(await channel.reading()).toMatchObject({ received: 1, replied: 1, botName: 'nova 助手' });
-    // The name comes from the gateway and is cached: the page asks on every open.
+    // The name is NOT cached: every ask is a fresh bounded read (凭据换了自然对得上）。
     await channel.reading();
-    expect(sends.filter((entry) => entry.url.endsWith('/users/@me'))).toHaveLength(1);
+    expect(sends.filter((entry) => entry.url.endsWith('/users/@me'))).toHaveLength(2);
     channel.stop();
   });
 });

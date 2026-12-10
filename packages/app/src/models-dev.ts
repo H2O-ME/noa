@@ -86,8 +86,19 @@ export function modelsDevCachePath(homedir?: string): string {
  * the first one is worth telling the operator about, since it means the
  * automatic source cannot be relied on for that model.
  */
+/**
+ * What models.dev says about one id. `contextWindow` is the voted window size
+ * when the providers agree (the window vote below); the compaction policy
+ * reads it back through `contextWindowOf`, so a model whose size nobody can
+ * agree on stays `undefined` — the policy then runs overflow-recovery only.
+ */
 export type ModelsDevAnswer =
-  | { readonly kind: 'declared'; readonly inputModalities: readonly string[] }
+  | {
+      readonly kind: 'declared';
+      readonly inputModalities: readonly string[];
+      /** Voted context-window size, when the entries agree on one. */
+      readonly contextWindow?: number;
+    }
   | { readonly kind: 'conflict' }
   | { readonly kind: 'absent' };
 
@@ -95,6 +106,13 @@ export type ModelsDevAnswer =
 export interface ModelsDevIndex {
   /** models.dev's answer for one id. */
   answer(model: string): ModelsDevAnswer;
+  /**
+   * The voted context window for one id, or undefined when models.dev cannot
+   * agree on one. This is the compaction policy's window authority (DSH reads
+   * the same fact off its adapter catalog and refuses `listModels()` for it);
+   * `undefined` means the launch runs on overflow recovery alone.
+   */
+  contextWindowOf(model: string): number | undefined;
   /**
    * Re-download when the cached copy is stale or missing. Never throws: the
    * caller is a boot path, and a model directory is not worth failing a start.
@@ -113,6 +131,8 @@ interface Evidence {
   yes: number;
   /** Entries whose `input` does not. */
   no: number;
+  /** Voted context windows, one per entry that declared a positive one. */
+  windows: number[];
 }
 
 /**
@@ -141,16 +161,20 @@ export function modelsDevKey(id: string): string {
  * @param raw - the entry, of unknown shape (the document is third-party JSON).
  * @returns the key it speaks for and whether it accepts images.
  */
-function entryEvidence(id: string, raw: unknown): { key: string; images: boolean } | undefined {
+function entryEvidence(id: string, raw: unknown): { key: string; images: boolean; window?: number } | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined;
-  const entry = raw as { canonical_model_id?: unknown; modalities?: unknown };
+  const entry = raw as { canonical_model_id?: unknown; modalities?: unknown; limit?: unknown };
   const key = modelsDevKey(id);
   if (key.length === 0) return undefined;
   const canonical = entry.canonical_model_id;
   if (typeof canonical === 'string' && modelsDevKey(canonical) !== key) return undefined;
   const input = (entry.modalities as { input?: unknown } | undefined)?.input;
   if (!Array.isArray(input)) return undefined;
-  return { key, images: input.includes('image') };
+  // The context window rides the same entry: `limit.context`, a positive token
+  // count. Same alias filter — an alias for another model speaks for that one.
+  const limit = (entry.limit as { context?: unknown } | undefined)?.context;
+  const window = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : undefined;
+  return { key, images: input.includes('image'), ...(window !== undefined ? { window } : {}) };
 }
 
 /**
@@ -171,9 +195,10 @@ export function buildModelsDevIndex(document: unknown): Map<string, ModelsDevAns
     for (const [id, raw] of Object.entries(models as Record<string, unknown>)) {
       const found = entryEvidence(id, raw);
       if (found === undefined) continue;
-      const slot = evidence.get(found.key) ?? { yes: 0, no: 0 };
+      const slot = evidence.get(found.key) ?? { yes: 0, no: 0, windows: [] };
       if (found.images) slot.yes += 1;
       else slot.no += 1;
+      if (found.window !== undefined) slot.windows.push(found.window);
       evidence.set(found.key, slot);
     }
   }
@@ -193,9 +218,40 @@ function decide(slot: Evidence): ModelsDevAnswer {
   const clear = winner * MAJORITY_DENOMINATOR >= total * MAJORITY_NUMERATOR;
   if (!clear) return { kind: 'conflict' };
   // Only the bit that was voted on is reported, in its minimal spelling.
-  return slot.yes > slot.no
-    ? { kind: 'declared', inputModalities: ['text', 'image'] }
-    : { kind: 'declared', inputModalities: ['text'] };
+  const window = decidedWindow(slot.windows);
+  return {
+    kind: 'declared',
+    inputModalities: slot.yes > slot.no ? ['text', 'image'] : ['text'],
+    ...(window !== undefined ? { contextWindow: window } : {}),
+  };
+}
+
+/**
+ * The agreed context window, if the entries that declared one agree.
+ *
+ * The window is voted with the same majority rule as the image bit, so the
+ * compaction policy reads the SAME quality of evidence for the denominator it
+ * divides by. A split that no side wins by two thirds is no answer at all:
+ * sizing a threshold off a coin flip would compact too early on the days the
+ * small claim wins and overflow on the days the large one does.
+ * @param windows - one voted window per entry that declared one.
+ * @returns the winning window, or undefined when nobody declared one or the
+ *   vote is unclear.
+ */
+function decidedWindow(windows: readonly number[]): number | undefined {
+  if (windows.length === 0) return undefined;
+  const counts = new Map<number, number>();
+  for (const w of windows) counts.set(w, (counts.get(w) ?? 0) + 1);
+  let best: number | undefined;
+  let bestCount = 0;
+  for (const [w, count] of counts) {
+    if (count > bestCount) {
+      best = w;
+      bestCount = count;
+    }
+  }
+  if (best === undefined) return undefined;
+  return bestCount * MAJORITY_DENOMINATOR >= windows.length * MAJORITY_NUMERATOR ? best : undefined;
 }
 
 /** The answer for one id, from a built index. */
@@ -207,7 +263,10 @@ function answerFrom(index: ReadonlyMap<string, ModelsDevAnswer>, model: string):
 /** Capabilities in the shape the catalog port speaks. Unknown fields stay absent. */
 export function capabilitiesFrom(answer: ModelsDevAnswer): ModelCapabilities | undefined {
   if (answer.kind !== 'declared') return undefined;
-  return { inputModalities: answer.inputModalities };
+  return {
+    inputModalities: answer.inputModalities,
+    ...(answer.contextWindow !== undefined ? { contextWindow: answer.contextWindow } : {}),
+  };
 }
 
 /**
@@ -287,6 +346,10 @@ export async function loadModelsDev(options: {
 
   return {
     answer: (model: string) => answerFrom(index, model),
+    contextWindowOf: (model: string) => {
+      const answer = answerFrom(index, model);
+      return answer.kind === 'declared' ? answer.contextWindow : undefined;
+    },
     refreshIfStale: async () => {
       if (now() - fetchedAt <= ttlMs) return false;
       return await download();

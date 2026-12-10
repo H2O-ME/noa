@@ -294,6 +294,12 @@ export interface ChatRequest {
   systemPrompt?: string;
   tools?: ToolDefinition[];
   signal?: AbortSignal;
+  /**
+   * Per-request output cap override (DSH `purpose:'compaction'` summarizer
+   * shape): when set, it replaces the client's configured `max_tokens` for
+   * this one request. Absent means the client default stands.
+   */
+  maxTokens?: number;
 }
 
 /**
@@ -309,6 +315,12 @@ export interface ChatProvider {
   stream(req: ChatRequest): AsyncIterable<StreamEvent>;
   /** Model id in force, when the client owns one (display + metadata lookups). */
   readonly model?: string;
+  /**
+   * The configured output cap in force (`max_tokens`), when the client owns
+   * one. The compaction pressure policy reads it as the output reservation;
+   * absent reads as uncapped and the policy's reserve rule stands in.
+   */
+  readonly maxTokens?: number;
   /**
    * Retarget THIS client at another model. In-place on purpose: the kernel,
    * the session handles and the roster all hold the same instance, so a

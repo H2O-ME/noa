@@ -15,6 +15,11 @@ export * from './protocol.js';
 export * from './types.js';
 export * from './runtime.js';
 export * from './media-inbound.js';
+export * from './inbox.js';
+// The peer pool, exported so the HOST can build the cron fire sink over the
+// same instance the channel drives (see `app/src/boot.ts`): two pools would
+// mean two chats fighting over one session log.
+export { PeerTurns } from './peers.js';
 // The credential verdict — `noa --check` needs the SAME answer the plugin uses to
 // decide whether to dial, so the two cannot disagree about a half-configured row
 // (an unexpanded `{env:NAME}` means "not configured", not "invalid").

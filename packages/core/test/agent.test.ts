@@ -1187,9 +1187,12 @@ describe('stale-todo nag', () => {
 
   it('keeps request-level trims out of the log (wire shrinks, history intact)', async () => {
     const seen: ChatRequest[] = [];
-    // Four tool turns → 4 tool groups + closing answer. Micro keeps the
-    // newest 3 tool groups verbatim, so the wire must show exactly the
-    // oldest result as a placeholder while the log keeps every body.
+    // Four tool turns → 4 tool groups + closing answer. With a low trim
+    // threshold the near-threshold micro policy ages older tool groups, so
+    // the wire must show the oldest result as a placeholder while the log
+    // keeps every body. The threshold is supplied live, the way the
+    // assembly does it (see `trimThreshold` in AgentOptions); without one
+    // the wire stays byte-identical (cache discipline).
     const provider = scriptedProvider([
       toolTurn('c1', 'work'),
       toolTurn('c2', 'work'),
@@ -1211,6 +1214,9 @@ describe('stale-todo nag', () => {
         rootDir: '.',
         tools: [noopTool('work')],
         emit: async () => {},
+        // A tiny threshold: the request image crosses 0.9× it from the first
+        // turn, so snip+micro are both enabled and micro keeps the newest.
+        trimThreshold: () => 1,
       }),
     );
     expect(seen).toHaveLength(5);

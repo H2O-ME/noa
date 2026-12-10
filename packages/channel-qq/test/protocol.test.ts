@@ -124,7 +124,7 @@ describe('QqApi', () => {
     expect(sends).toBe(2);
   });
 
-  it('reads the bot\'s own username from /users/@me, caches it, and never invents one', async () => {
+  it('reads the bot\'s own username from /users/@me and never invents one', async () => {
     // The settings page shows this as 「BOT 名称」, so the only two answers allowed
     // are the gateway's own username and an honest null — the page says 「取不到」
     // rather than printing something plausible.
@@ -138,9 +138,9 @@ describe('QqApi', () => {
 
     expect(await api.botName()).toBe('nova 助手');
     expect(urls).toEqual(['https://api.sgroup.qq.com/users/@me']);
-    // Cached per appId: the page asks on every open, the gateway is asked once.
+    // No cache: every ask is a fresh bounded read (凭据换了自然对得上，无需缓存键）。
     expect(await api.botName()).toBe('nova 助手');
-    expect(urls).toHaveLength(1);
+    expect(urls).toHaveLength(2);
 
     // An answer without a username is not a name.
     username = undefined;
@@ -268,7 +268,7 @@ describe('parseInbound', () => {
 class FakeSocket implements GatewaySocket {
   sent: string[] = [];
   private messageCb: ((data: string) => void) | undefined;
-  private closeCb: ((hadError: boolean) => void) | undefined;
+  private closeCb: ((info: { code?: number; reason?: string }) => void) | undefined;
 
   async open(): Promise<void> {
     /* factory resolves with the socket ready */
@@ -279,7 +279,7 @@ class FakeSocket implements GatewaySocket {
   }
 
   close(): void {
-    this.closeCb?.(false);
+    this.closeCb?.({});
   }
 
   emit(data: unknown): void {
@@ -287,14 +287,14 @@ class FakeSocket implements GatewaySocket {
   }
 
   disconnect(): void {
-    this.closeCb?.(false);
+    this.closeCb?.({});
   }
 
   onMessage(cb: (data: string) => void): void {
     this.messageCb = cb;
   }
 
-  onClose(cb: (hadError: boolean) => void): void {
+  onClose(cb: (info: { code?: number; reason?: string }) => void): void {
     this.closeCb = cb;
   }
 }

@@ -25,6 +25,7 @@ import {
   compaction as compactionKey,
   errMessage,
   sessions as sessionsKey,
+  tools as toolsKey,
   type Plugin,
 } from '@noa/core';
 import { PluginHost, TOOLBOX_ENTRY_ID } from './host.js';
@@ -100,9 +101,17 @@ async function runRoster(env: Environment, opts: CreateKernelOptions): Promise<v
   // live loader, so handing them over before the fibers exist would report every
   // row as disabled/failed for the duration of the load.
   env.state.rows = rows;
-  if (opts.config.autoCompactTokenLimit !== undefined && opts.perRequestCompact === true) {
+  // The per-request gate is armed whenever perRequestCompact is on — the
+  // threshold comes from the live pressure policy (window-derived by
+  // default; an explicit `autoCompactTokenLimit` still wins inside the
+  // resolver). When no window is known the policy answers undefined and the
+  // gate stands down; overflow recovery covers that case.
+  if (opts.perRequestCompact === true) {
     wrapHeadlessCompact(env.hooks(), {
-      limit: opts.config.autoCompactTokenLimit,
+      limit: () => env.pressure()?.thresholdTokens,
+      policy: () => env.pressure(),
+      systemPrompt: env.systemPrompt,
+      tools: () => [...(env.root.get(toolsKey)?.all() ?? [])],
       compact: (options) => env.root.must(compactionKey).run(options),
       client: env.provider,
       target: () => env.root.get(sessionsKey)?.current() ?? undefined,

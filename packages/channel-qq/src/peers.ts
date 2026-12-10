@@ -127,6 +127,13 @@ export interface PeerTurnDeps {
    * 只按 `peerId` 走，因为发送只需要被动窗口，不需要 `Peer` 的其它字段。
    */
   sendFile?: (peerId: string, path: string, caption: string) => Promise<void>;
+  /**
+   * Typing indicator seat (Hermes `send_typing`, threaded through the turn
+   * observer): fires on tool starts so a long run keeps the "正在输入…"
+   * bubble alive. The inbound handler also fires it on receipt. Absent = no
+   * typing (memory-only assemblies).
+   */
+  typing?: (peerId: string) => void;
 }
 
 /**
@@ -202,6 +209,41 @@ export class PeerTurns {
    * @param peer - 发消息的 QQ 对端。
    * @returns 回复文本。
    */
+  /**
+   * Run one cron prompt on one peer's conversation (the scheduler's door).
+   *
+   * Same machinery as a chat message — `promptOnce` with the same observer —
+   * so a cron turn gets the same approval gate, narration budget and
+   * held-answer path. The difference: there is no inbound `msg_id`, so the
+   * answer's delivery depends on the peer's live passive window; with none,
+   * the outbox holds it for the peer's next message (never dropped).
+   * @param prompt - the scheduled instruction.
+   * @param peerId - `group:<id>` / `c2c:<id>`.
+   * @returns the reply text (already handed to the outbox by the caller path).
+   */
+  async runCronPrompt(prompt: string, peerId: string): Promise<string> {
+    const peer: Peer = {
+      kind: peerId.startsWith('group:') ? 'group' : 'c2c',
+      openid: peerId.slice(peerId.indexOf(':') + 1),
+      peerId,
+      actorId: peerId.startsWith('c2c:') ? peerId.slice(4) : '',
+    };
+    const agent = await this.agentFor(peer);
+    const observer = turnObserver(peer, this.deps);
+    const result = await promptOnce(agent, this.asks, { text: prompt }, peer, observer);
+    return result.reply;
+  }
+
+  /** The most recently spoken peer (the cron home channel), or undefined. */
+  homePeer(): string | undefined {
+    // The last bound chat that spoke is the map's last insertion; bindings are
+    // written on first contact and re-written on switch, so the tail is the
+    // freshest conversation. A relay binding still counts — cron answers go
+    // to wherever the operator last talked.
+    const entries = [...this.deps.bindings.entries()];
+    return entries.length > 0 ? entries[entries.length - 1]![0] : undefined;
+  }
+
   private async runPrompt(agent: AgentSession, turn: TurnInput, peer: Peer): Promise<RemoteAnswer> {
     const observer = turnObserver(peer, this.deps);
     const result = await promptOnce(agent, this.asks, turn, peer, observer);

@@ -70,7 +70,7 @@ function rig(): { send: (peerId: string, rich: unknown) => Promise<string[]>; ca
       };
       calls.push(call);
       if (target.includes('/getAppAccessToken')) return jsonResponse(200, { access_token: 't', expires_in: 7200 });
-      if (target.includes('/gateway/bot')) return jsonResponse(200, { url: 'wss://gateway.test' });
+      if (target.includes('/gateway')) return jsonResponse(200, { url: 'wss://gateway.test' });
       if (target.includes('/upload_prepare')) {
         return jsonResponse(200, {
           upload_id: 'up-1',
@@ -107,10 +107,18 @@ describe('local file upload follows the conversation kind', () => {
     ]);
     // 合并（`/files`）与发送也必须是同一场景。
     expect(calls.some((call) => call.url.endsWith('/v2/groups/G1/files'))).toBe(true);
-    const message = calls.find((call) => call.url.includes('/messages'));
-    expect(message?.url).toContain('/v2/groups/G1/messages');
-    expect(message?.body['msg_type']).toBe(7);
-    expect(message?.body['media']).toEqual({ file_info: 'FILE_INFO' });
+    // 配文单独先发（QQ 的 msg_type 7 只渲染 media，配文骑在气泡上会被平台丢弃），
+    // 媒体条裸发。
+    const messages = calls.filter((call) => call.url.includes('/messages'));
+    expect(messages.map((call) => call.url)).toEqual([
+      'https://api.sgroup.qq.com/v2/groups/G1/messages',
+      'https://api.sgroup.qq.com/v2/groups/G1/messages',
+    ]);
+    expect(messages[0]?.body['msg_type']).toBe(0);
+    expect(messages[0]?.body['content']).toBe('看图');
+    expect(messages[1]?.body['msg_type']).toBe(7);
+    expect(messages[1]?.body['media']).toEqual({ file_info: 'FILE_INFO' });
+    expect(messages[1]?.body['content']).toBeUndefined();
   });
 
   it('still uploads a c2c local file through /v2/users/ and sends it as a c2c message', async () => {

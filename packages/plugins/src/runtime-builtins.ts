@@ -69,6 +69,8 @@ export function kernelPlugins(env: Environment, opts: CreateKernelOptions): Plug
       return spill === undefined ? [] : [spill.dir()];
     },
     ...(opts.workspace !== undefined ? { workspace: opts.workspace } : {}),
+    // No `cron` here: the fire sink is a container service (`cron-fire`) the
+    // assembly publishes; the cron plugin reads it with `ctx.get`.
     // NOTE: no `bash` / `search` here. Each configurable builtin owns its own
     // `Config` schema and reads its row's settings in `apply(ctx, config)`.
     // Read through the container, lazily (see `userQuestions` in core's

@@ -87,6 +87,11 @@ export function memoryDir(homedir: string = os.homedir()): string {
   return path.join(appHome(homedir), 'memory');
 }
 
+/** `~/.noa/cron.json` — the durable schedule store (see `cron.ts`). */
+export function cronPath(homedir: string = os.homedir()): string {
+  return path.join(appHome(homedir), 'cron.json');
+}
+
 /**
  * Tool-output spill root — `~/.noa/cache/tool-outputs/` (the trusted read
  * root exemption) or, with `sessionId`, that session's own group dir.

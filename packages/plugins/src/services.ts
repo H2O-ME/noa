@@ -78,6 +78,13 @@ export function llmProvider(p: {
         get model(): string {
           return p.provider.model ?? p.model;
         },
+        // Read through the same live cast as the affinity binding: a client
+        // that reports its cap (the wire client) answers; one that does not
+        // reads as uncapped, and the pressure policy falls back to its
+        // reserve rule.
+        get maxTokens(): number | undefined {
+          return (p.provider as { readonly maxTokens?: number }).maxTokens;
+        },
         bindSession: (sessionId) => affinity.setSessionId?.(sessionId),
       });
     },

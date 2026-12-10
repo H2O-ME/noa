@@ -24,7 +24,7 @@ export async function probeQqBotConnection(opts: { appId: string; clientSecret: 
   const manager = new AccessTokenManager(opts.appId, opts.clientSecret, globalThis.fetch);
   const token = await manager.get();
   if (token.length === 0) throw new Error('empty access token');
-  const res = await globalThis.fetch('https://api.sgroup.qq.com/gateway/bot', {
+  const res = await globalThis.fetch('https://api.sgroup.qq.com/gateway', {
     headers: { Authorization: `QQBot ${token}` },
   });
   const body = (await res.json().catch(() => undefined)) as { url?: unknown } | undefined;

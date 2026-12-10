@@ -58,6 +58,7 @@ import { CompactionRunner } from './compaction-runner.js';
 import { PromptQueue, type QueuedPrompt } from './prompt-queue.js';
 import { RunMeter } from './metrics.js';
 import { formatInterjection } from '../interjection.js';
+import { isContextOverflowMessage } from '../overflow.js';
 import type { KernelEvent, NoticeCode, TurnPhase } from './protocol.js';
 import { createAnchors, lastLoggedUsage, resetAnchors, type UsageAnchorState } from './usage-anchor.js';
 
@@ -104,8 +105,21 @@ export interface AgentSessionDeps {
   maxTurns?: number;
   /** Spill dir for oversized tool results. */
   cacheDir: () => string;
-  /** Auto-compact threshold (prompt tokens); omit to disable all gates. */
-  autoCompactLimit?: number;
+  /**
+   * Auto-compact threshold (prompt tokens); omit to disable all gates.
+   *
+   * A THUNK, read live: the threshold is a function of the model in force
+   * (window-derived), and `/model` can move it mid-session. A captured number
+   * would keep gating against the previous model's window.
+   */
+  autoCompactLimit?: () => number | undefined;
+  /**
+   * The resolved pressure policy for the model in force (window-derived
+   * trigger + retention + summary cap). Read live like `autoCompactLimit`;
+   * the compaction runner prices retention and the summary cap from it.
+   * Absent means the legacy fixed-limit shape (char-budget retention).
+   */
+  compactPressure?: () => import('../compact-policy.js').CompactPressure | undefined;
   /**
    * Headless single-run mode: the boundary gates (pre/post) are useless when
    * one run spans the whole task — the assembly layer gates INSIDE every
@@ -151,6 +165,14 @@ export class AgentSession {
   /** The compaction lifecycle and its in-flight interlock (see `compaction-runner.ts`). */
   private readonly compaction: CompactionRunner;
   private readonly stats: UsageStats = emptyStats();
+  /**
+   * How many `run/stats` log rows existed when this handle was constructed.
+   * `usageSnapshot` folds only rows AFTER this count from the log (previous
+   * processes' billed totals the live counters never saw) — rows this
+   * process appended itself are already in `stats`, so folding them too
+   * would double-count.
+   */
+  private readonly loggedStatsAtBoot: number;
   private readonly anchors: UsageAnchorState = createAnchors();
   /** Per-run timings for the `run_stats` event (one run at a time). */
   private readonly meter = new RunMeter();
@@ -184,6 +206,10 @@ export class AgentSession {
 
   constructor(deps: AgentSessionDeps) {
     this.deps = deps;
+    // The boot boundary for the usage fold (see `usageSnapshot`): every
+    // run/stats row already in the log at construction belongs to a previous
+    // process; rows appended from here on are this process's own.
+    this.loggedStatsAtBoot = deps.session.events.filter((e) => e.type === 'run/stats').length;
     // A throwing surface listener is reported onto the same stream instead of
     // escaping from inside the run loop (which crashed the process).
     this.events = new EventPump((err) => {
@@ -224,6 +250,16 @@ export class AgentSession {
         requestTools: () => deps.tools(),
         notice: (text) => { this.notice('compact_failed', text); },
         anchors: () => this.anchors,
+        // The pressure policy's numbers, read live: retention and the
+        // summary cap follow the model in force, and the system prompt
+        // replays as the summary request's warm prefix (DSH).
+        ...(deps.compactPressure === undefined
+          ? {}
+          : {
+              retainTokens: () => deps.compactPressure?.()?.retainTokens,
+              summaryMaxTokens: () => deps.compactPressure?.()?.summaryMaxTokens,
+              systemPrompt: () => deps.systemPrompt,
+            }),
       },
       deps.autoCompactLimit,
       deps.perRequestCompact === true,
@@ -262,9 +298,33 @@ export class AgentSession {
     return this.phase;
   }
 
-  /** Cumulative usage stats (copy; safe to render). */
+  /**
+   * Cumulative usage stats (copy; safe to render).
+   *
+   * The in-memory counters are the LIVE process's view; a resumed session
+   * starts them at zero even though every billed request is still in the
+   * log. `/usage` must not under-report after a restart, so the snapshot
+   * folds the log's `run/stats` rows in: turns, prompt/completion/cached
+   * are per-run sums already, and the fold adds the resumed past to the
+   * live present. The fold runs over the in-memory event list (already
+   * loaded), so there is no extra IO on the `/usage` path.
+   */
   usageSnapshot(): UsageStats {
-    return { ...this.stats };
+    const folded: UsageStats = { ...this.stats };
+    // Only rows that predate this handle: rows this process appended itself
+    // are already inside `this.stats` (publishRunStats writes the row from
+    // the same counters), so folding them would double-count every run.
+    let seen = 0;
+    for (const evt of this.deps.session.events) {
+      if (evt.type !== 'run/stats') continue;
+      seen += 1;
+      if (seen > this.loggedStatsAtBoot) break;
+      folded.turns += evt.stats.requests;
+      folded.promptTokens += evt.stats.promptTokens;
+      folded.completionTokens += evt.stats.completionTokens;
+      folded.cachedTokens += evt.stats.cachedTokens;
+    }
+    return folded;
   }
 
   get lastUsage(): Usage | undefined {
@@ -994,11 +1054,42 @@ export class AgentSession {
       for await (const event of runAgent(options)) {
         await this.consume(event);
       }
-    } catch (err) {
+    } catch (caught) {
       failed = true;
+      let err: unknown = caught;
       // Repair the log BEFORE classification/propagation — the old trio of
       // persist → repair → classify, now owned by the run loop itself.
       await persistMissingToolResults(this.deps.session, this.deps.messages).catch(() => undefined);
+      // OVERFLOW RECOVERY (DSH/ZCode): the provider just confirmed the surface
+      // is too long. Bypass the pressure threshold, compact maximally
+      // (retain 0), and retry the run once — the same move ZCode's reactive
+      // compact makes. Only when compaction produced a DIFFERENT (shrunk)
+      // surface does the retry make sense; when it cannot shrink further the
+      // original error stands and the user-facing copy says so.
+      if (!signal.aborted && isContextOverflowMessage(errMessage(err))) {
+        const recovered = await this.recoverFromOverflow().catch(() => false);
+        if (recovered) {
+          try {
+            await this.preflightCompact();
+            const options2 = this.agentOptions(signal, run);
+            for await (const event of runAgent(options2)) {
+              await this.consume(event);
+            }
+            failed = false;
+            // A recovered run still gets its stats row, like the happy path.
+            await this.publishRunStats();
+            run.settle('completed');
+            this.deps.approvals.failAll('aborted');
+            this.askSeam.failQuestions('aborted');
+            return;
+          } catch (retryErr) {
+            // The retry failed too — fall through with the RETRY's error,
+            // which is the fresher fact (it carries the endpoint's answer
+            // to the shrunk request), not the original overflow.
+            err = retryErr;
+          }
+        }
+      }
       // A failed run still has numbers worth showing (how far it got, what it
       // spent); they precede `run_failed`, the terminator, like `done`'s do.
       await this.publishRunStats();
@@ -1104,6 +1195,12 @@ export class AgentSession {
       // accessor must answer with the model in force at the moment of the
       // request rather than the one that happened to be selected at start.
       ...(deps.inputModalities === undefined ? {} : { inputModalities: deps.inputModalities }),
+      // The trim threshold, read live for the same reason: `/model` moves the
+      // window, and a captured threshold would trim against the old model's
+      // size. Absent (no policy) means the request goes out untrimmed.
+      ...(deps.compactPressure === undefined
+        ? {}
+        : { trimThreshold: () => deps.compactPressure?.()?.thresholdTokens }),
       signal,
     };
   }
@@ -1186,6 +1283,20 @@ export class AgentSession {
 
   private preflightCompact(): Promise<void> {
     return this.compaction.preflight();
+  }
+
+  /**
+   * Overflow recovery: compact maximally (retain 0) and report whether the
+   * surface actually shrank. A maximal compaction that changes nothing (one
+   * indivisible unit) returns false — retrying the same request would just
+   * re-buy the same 400.
+   * @returns whether the surface shrank.
+   */
+  async recoverFromOverflow(): Promise<boolean> {
+    if (this.closed || this.compacting) return false;
+    const before = this.deps.messages.length;
+    const outcome = await this.compaction.compactNow();
+    return outcome.surface.length < before;
   }
 
   private postTurnCompact(): Promise<void> {

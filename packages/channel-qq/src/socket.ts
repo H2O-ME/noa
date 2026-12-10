@@ -49,6 +49,13 @@ export const defaultSocketFactory: SocketFactory = async (url) => {
     send: (data) => ws.send(data),
     close: () => ws.close(),
     onMessage: (cb) => ws.addEventListener('message', (ev) => cb(String((ev as MessageEvent).data))),
-    onClose: (cb) => ws.addEventListener('close', () => cb(false)),
+    // The WS close code decides recovery (4004/4008/4009/49xx — see gateway.ts
+    // handleClose). Undici exposes it on the close event; runtimes that do
+    // not simply leave it undefined and the generic reconnect path stands.
+    onClose: (cb) =>
+      ws.addEventListener('close', (ev) => {
+        const e = ev as CloseEvent;
+        cb({ ...(typeof e.code === 'number' ? { code: e.code } : {}), ...(e.reason ? { reason: e.reason } : {}) });
+      }),
   };
 };

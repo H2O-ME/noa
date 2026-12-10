@@ -86,6 +86,14 @@ export interface OpenSessionDeps {
    * `session-ask.ts`). Absent = every gated call asks the human directly.
    */
   reviewer?: CallReviewer;
+  /**
+   * The resolved pressure policy for the model in force, read live (see
+   * `pressure.ts`). The assembly supplies it; a bare kernel test omits it and
+   * sessions run without a window-derived threshold (an explicit
+   * `autoCompactTokenLimit` still gates, and overflow recovery runs
+   * regardless).
+   */
+  compactPressure?: () => import('@noa/core').CompactPressure | undefined;
 }
 
 /**
@@ -142,9 +150,15 @@ export async function openAgentSession(
     cacheDir: () => p.cacheDir(session.id),
     compact: p.compact,
     canAskUser: p.canAskUser,
-    ...(p.config.autoCompactTokenLimit !== undefined
-      ? { autoCompactLimit: p.config.autoCompactTokenLimit }
-      : {}),
+    // The threshold is read LIVE through the policy: the window moves with
+    // `/model`, so a captured number would gate against the old model's
+    // window. An explicit operator limit still wins inside the resolver.
+    ...(p.compactPressure === undefined
+      ? {}
+      : {
+          autoCompactLimit: () => p.compactPressure?.()?.thresholdTokens,
+          compactPressure: p.compactPressure,
+        }),
     ...(p.perRequestCompact ? { perRequestCompact: true } : {}),
     ...(p.inputModalities === undefined ? {} : { inputModalities: p.inputModalities }),
     ...(p.titleProvider === undefined ? {} : { titleProvider: p.titleProvider }),

@@ -145,16 +145,18 @@ export function buildMessagePlan(
     opts.msgId === undefined ? {} : { msg_id: opts.msgId, msg_seq: nextSeq(opts.msgId) };
   const rich = opts.rich;
   if (rich?.fileInfo !== undefined) {
-    return {
-      bodies: [
-        {
-          msg_type: 7,
-          media: { file_info: rich.fileInfo },
-          ...(opts.content.length > 0 ? { content: opts.content } : {}),
-          ...window(),
-        },
-      ],
-    };
+    // QQ renders ONLY the media field on msg_type 7 — a caption riding the
+    // media bubble's `content` is silently dropped (Hermes send.py:241-245).
+    // So the caption goes out as its own plain-text message(s) FIRST and the
+    // media bubble goes bare. Known cost: if the media send then fails, the
+    // caption has already landed and the error is thrown after a partial
+    // send — the same trade Hermes makes; the alternative (losing the
+    // caption on every media message) is worse.
+    const bodies: Array<Record<string, unknown>> = opts.content.trim().length > 0
+      ? chunkText(opts.content).map((chunk) => ({ msg_type: 0, content: chunk, ...window() }))
+      : [];
+    bodies.push({ msg_type: 7, media: { file_info: rich.fileInfo }, ...window() });
+    return { bodies };
   }
   if (rich?.markdown !== undefined) {
     const chunks = chunkText(rich.markdown);

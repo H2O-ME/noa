@@ -7,7 +7,7 @@
  * this one by whoever calls `createAgentKernel`, that one by every caller of
  * the resulting handle.
  */
-import type { ChatProvider, EmbeddingClient, ModelCatalogPort, ModelDefaultsPort, PluginEntryOptions, PricingTable, SubagentProgress, SurfaceRows, TranscriptionClient } from '@noa/core';
+import type { ChatProvider, CronFireSink, EmbeddingClient, ModelCatalogPort, ModelDefaultsPort, PluginEntryOptions, PricingTable, SubagentProgress, SurfaceRows, TranscriptionClient } from '@noa/core';
 import type { PluginEntryConfig } from './plugin-tree.js';
 import type { ApprovalMode } from './permission.js';
 import type { CallReviewer } from './reviewer.js';
@@ -18,7 +18,14 @@ export interface KernelConfig {
   /** config.systemPrompt — appended session directives, not the persona. */
   userInstructions?: string;
   maxTurns?: number;
+  /**
+   * Operator's explicit prompt-token threshold for auto-compaction. When set
+   * it wins over the window arithmetic; when absent the threshold is derived
+   * from the model window (`min(W×0.8, W−O−B)`, B = autoCompactHeadroomTokens).
+   */
   autoCompactTokenLimit?: number;
+  /** Headroom beyond the output reservation in the pressure formula. */
+  autoCompactHeadroomTokens?: number;
   /**
    * Token budget for the injected AGENTS.md chain
    * (config.projectDocMaxTokens). Deployment-varying, so it is config rather
@@ -172,6 +179,14 @@ export interface CreateKernelOptions {
    * 「收到一条语音，未配置转写」and keeps the rest of the message.
    */
   transcriber?: TranscriptionClient;
+  /**
+   * How a cron fire reaches its peer — built by the SURFACE (the QQ channel
+   * owns the peer sessions and the outbox) and published as the `cron-fire`
+   * capability. Absent means the cron plugin never starts its clock: a
+   * headless kernel still serves turns, and the `cron` tool accepts schedules
+   * only where a clock seat exists. See `cron-scheduler.ts`.
+   */
+  cronSink?: CronFireSink;
   /**
    * What each model costs, when the deployment wrote a price table.
    *

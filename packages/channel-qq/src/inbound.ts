@@ -7,15 +7,27 @@
  * 单独驱动一条假事件来测，而不必装配整个通道。
  */
 import { errMessage, type ImageAttachmentRef } from '@noa/core';
+import { classifyProviderFailure } from '@noa/ai';
 import { parseInbound, type Peer, type QqAttachment, type QqBotChannelStats, type TurnInput } from './types.js';
 import { parseInteraction } from './interact.js';
-import { resolveInboundImages, resolveInboundVoice } from './media-inbound.js';
+import { classifyAttachment, resolveInboundImages, resolveInboundVoice } from './media-inbound.js';
+import { QqInbox, type InboxRecord } from './inbox.js';
 import type { QqGatewayOptions } from './protocol.js';
 import type { RemoteAnswer } from './peers.js';
 import { sendReply, type ReplySink } from './reply.js';
 
 /** 被动回复窗口（略短于官方上限，留出网络余量）：群 5 分钟、单聊 60 分钟。 */
 const GROUP_WINDOW_MS = 4.5 * 60_000;
+/**
+ * The failure line a peer sees, from the one classifier (`@noa/ai` failure.ts):
+ * quota/auth/overflow get their actionable sentence; anything unclassifiable
+ * keeps the old generic line. The upstream body NEVER crosses into the chat —
+ * the classifier returns fixed sentences only.
+ */
+function failureSentence(err: unknown): string {
+  const classified = classifyProviderFailure(err);
+  return classified.kind === 'unknown' ? '（处理消息时出错，请稍后重试）' : `（${classified.sentence}）`;
+}
 const C2C_WINDOW_MS = 55 * 60_000;
 /**
  * 事件去重的 TTL 与容量上限。
@@ -129,6 +141,33 @@ export interface InboundHandlerOptions {
    * 解析在它之前就做完了。
    */
   interject?: (turn: TurnInput, peer: Peer) => boolean;
+  /**
+   * Deliver one cron answer to a peer (the scheduler's sink).
+   *
+   * Runs the prompt through `brain` (the same door a chat message uses) and
+   * sends the result through the reply seat with this peer's live passive
+   * window; when the window is closed the answer is HELD for the peer's next
+   * message, exactly like a long chat turn's conclusion. Returns whether the
+   * turn ran at all (false = the channel is closed / no peer).
+   *
+   * Exposed on the handler (not the channel) because the hold/flush
+   * machinery lives here — a cron sink that bypassed it would drop answers
+   * the window had already closed on.
+   */
+  cronFire?: (prompt: string, peerId: string) => Promise<boolean>;
+  /**
+   * The durable inbox: every inbound message is claimed (persisted dedup
+   * watermark) and appended to `inbox.jsonl` BEFORE processing, and every
+   * attachment byte is downloaded immediately (the CDN URL expires) with
+   * its local path recorded. Absent = memory-only dedup (tests, embedders).
+   */
+  inbox?: QqInbox;
+  /**
+   * Typing indicator seat (Hermes `send_typing`): a C2C input-notify that
+   * shows "对方正在输入…" for 60s, debounced to ~50s. The channel supplies
+   * it because it owns the token and the last msg_id; absent = no typing.
+   */
+  typing?: (peerId: string) => void;
 }
 
 /** 入站事件的处理器：网关把每条 dispatch 交给它。 */
@@ -234,16 +273,28 @@ export class InboundHandler {
     const inbound = parseInbound(event.t, event.d);
     if (inbound === undefined) return;
     const { peer, message } = inbound;
-    // 平台会重复推送同一 msg_id —— 去重后再入队（TTL 内算重复，过期算新消息）。
-    if (this.isDuplicate(message.id)) return;
+    // 原子认领在一切处理之前（Hermes 的持久去重）：平台会重复推送同一 msg_id
+    // （Resume 重放、重连重推），进程重启后内存去重表是空的——先以持久水位
+    // 认领，再处理。认领失败 = 这条已处理过，直接丢弃，绝不跑第二轮。
+    // 没有 inbox 时退回进程内 TTL 去重（测试/嵌入装配的形状不变）。
+    const inbox = this.options.inbox;
+    if (inbox !== undefined) {
+      if (!inbox.claim(message.id)) return;
+    } else if (this.isDuplicate(message.id)) {
+      return;
+    }
     this.passive.set(peer.peerId, { msgId: message.id, at: Date.now() });
     // 计数放在这里：一条去重后的入站消息（无论后面走旁路还是队列）都是「收到」。
     this.received += 1;
     this.lastReceivedAt = Date.now();
+    try { this.options.typing?.(peer.peerId); } catch { /* typing is decorative */ }
     const text = message.content.trim();
     const hasAttachments = (message.attachments?.length ?? 0) > 0;
     // 纯文本空且没有附件才是「空消息」；一张没配文字的图是有内容的。
     if (text.length === 0 && !hasAttachments) return;
+    // 收件落盘 + 附件即时下载（URL 会过期）：在任何处理之前完成，记录里带
+    // 本地路径。失败只记在记录里，不挡这一轮。
+    if (inbox !== undefined) void this.recordInbound(inbox, peer, message);
     // 遥控指令走队列**之外**的旁路：见 `InboundHandlerOptions.remote` —— 排队会让
     // 一条审批答复永远堵在它自己所等的那一轮后面。带附件的消息不是指令。
     if (!hasAttachments && this.options.remote?.claim(text, peer) === true) {
@@ -267,7 +318,7 @@ export class InboundHandler {
         this.options.reply,
         this.options.log,
         peer,
-        { text: '（处理这条消息时出了点问题，请稍后重试）' },
+        { text: failureSentence(err) },
         'replied',
       ).catch(() => undefined);
     });
@@ -291,6 +342,53 @@ export class InboundHandler {
    * @param pending - the raw inbound turn (text plus attachments).
    * @param peer - who sent it.
    */
+  /**
+   * Record one inbound message to the inbox: download every attachment NOW
+   * (the CDN URL expires) and append the line. Fire-and-forget from the
+   * dispatch path — a slow download must not gate the turn — but the claim
+   * already landed synchronously, so a crash here still leaves the message
+   * marked handled rather than replayed.
+   */
+  private async recordInbound(
+    inbox: QqInbox,
+    peer: Peer,
+    message: {
+      id: string;
+      content: string;
+      author?: { user_openid?: string; member_openid?: string };
+      attachments?: readonly QqAttachment[];
+    },
+  ): Promise<void> {
+    const atts: import('./inbox.js').InboxAttachment[] = [];
+    const fetchMedia = this.options.fetchMedia;
+    for (const att of message.attachments ?? []) {
+      const kind = classifyAttachment(att);
+      if (fetchMedia !== undefined && att.url !== undefined) {
+        atts.push(await inbox.downloadAttachment(att, kind, fetchMedia));
+      } else {
+        atts.push({
+          kind,
+          ...(att.content_type !== undefined ? { contentType: att.content_type } : {}),
+          ...(att.filename !== undefined ? { filename: att.filename } : {}),
+          ...(att.asr_refer_text !== undefined ? { asrReferText: att.asr_refer_text } : {}),
+          ...(att.voice_wav_url !== undefined ? { voiceWavUrl: att.voice_wav_url } : {}),
+          downloadError: fetchMedia === undefined ? '本通道没有媒体下载能力' : 'no url',
+        });
+      }
+    }
+    const record: InboxRecord = {
+      id: message.id,
+      peerId: peer.peerId,
+      kind: peer.kind,
+      actorId: peer.actorId,
+      content: message.content,
+      receivedAt: Date.now(),
+      attachments: atts,
+      claimedAt: Date.now(),
+    };
+    await inbox.append(record);
+  }
+
   private async deliver(pending: PendingTurn, peer: Peer): Promise<void> {
     if (this.closed) return;
     // 先补发寄存的结论：这一条消息刚落账，被动窗口是新的，而寄存的那条正是缺一个窗口。
@@ -435,7 +533,7 @@ export class InboundHandler {
       answer = await brain(turn, peer);
     } catch (err) {
       log(`brain failed for ${peer.peerId}: ${errMessage(err)}`);
-      answer = { text: '（处理消息时出错，请稍后重试）' };
+      answer = { text: failureSentence(err) };
     }
     if (this.closed) return;
     const outcome = await sendReply(reply, log, peer, answer, 'replied');
@@ -451,6 +549,41 @@ export class InboundHandler {
     if (answer.text.trim().length === 0) return;
     log(`qqbot: holding the answer for ${peer.peerId} until its next message (${outcome.reason ?? 'unknown'})`);
     this.hold(peer, answer);
+  }
+
+  /**
+   * One cron fire: run the prompt through `brain`, deliver through the reply
+   * seat, hold when the window is closed (the `replyOnce` contract, minus the
+   * inbound queue — a cron turn must not wait behind a chat turn, and a chat
+   * turn must not wait behind it; `promptOnce` itself serializes per session).
+   * @returns whether the turn ran.
+   */
+  async fireCron(prompt: string, peerId: string): Promise<boolean> {
+    if (this.closed) return false;
+    const { brain, log } = this.options;
+    const peer: Peer = {
+      kind: peerId.startsWith('group:') ? 'group' : 'c2c',
+      openid: peerId.slice(peerId.indexOf(':') + 1),
+      peerId,
+      actorId: peerId.startsWith('c2c:') ? peerId.slice(4) : '',
+    };
+    let answer: RemoteAnswer;
+    try {
+      answer = await brain({ text: prompt }, peer);
+    } catch (err) {
+      log(`cron brain failed for ${peerId}: ${errMessage(err)}`);
+      answer = { text: failureSentence(err) };
+    }
+    if (this.closed) return false;
+    const outcome = await sendReply(this.options.reply, log, peer, answer, 'cron');
+    if (outcome.ok) {
+      this.replied += 1;
+      return true;
+    }
+    if (answer.text.trim().length === 0) return true;
+    log(`qqbot: holding the cron answer for ${peerId} until its next message (${outcome.reason ?? 'unknown'})`);
+    this.hold(peer, answer);
+    return true;
   }
 
   /** 一条有附件但没有可读内容的消息：如实回一句，不开空轮次。 */
@@ -476,6 +609,9 @@ export class InboundHandler {
     let images: readonly ImageAttachmentRef[] | undefined;
     const parts: string[] = text.length > 0 ? [text] : [];
     if (attachments.length > 0) {
+      // 收件归档的即时下载已经把每个附件落了地（见 recordInbound）；Turn 的
+      // 图片引用仍走内核的内容寻址管线（admitImage 的嗅探+上限），不重复造。
+      // 下载失败的附件在收件记录里有 downloadError，这里只记日志。
       // 语音可以先靠平台自带的 `asr_refer_text` 满足，不需要下载能力；图片必须下载。
       const fetch = fetchMedia ?? (async (): Promise<Uint8Array> => {
         throw new Error('本通道没有媒体下载能力');

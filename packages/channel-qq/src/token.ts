@@ -29,7 +29,8 @@ export type FetchLike = (
   init?: { method?: string; headers?: Record<string, string>; body?: string | Uint8Array; signal?: AbortSignal },
 ) => Promise<HttpClientResponse>;
 
-export const TOKEN_ENDPOINT = 'https://api.bot.qq.com/app/getAppAccessToken';
+/** Hermes qqbot `TOKEN_URL`（constants.py）——以参考实现为准，不用文档猜测的 host。 */
+export const TOKEN_ENDPOINT = 'https://bots.qq.com/app/getAppAccessToken';
 /** Token 生命周期 7200s；余量低于该值即刷新（官方建议余量 <120s 主动换新）。 */
 const TOKEN_REFRESH_MARGIN_MS = 120_000;
 
@@ -107,7 +108,11 @@ export class AccessTokenManager {
   }
 
   private async request(creds: ResolvedCredentials): Promise<string> {
-    const body = await withDeadline(async (signal) => {
+    // One retry on a transport failure: the token endpoint occasionally times
+    // out under load, and treating that as a verdict would take the whole
+    // channel down for weather (the spec asks for exactly this one retry).
+    // A second failure propagates to the caller unchanged.
+    const attempt = async () => await withDeadline(async (signal) => {
       const res = await this.fetchFn(TOKEN_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -122,6 +127,12 @@ export class AccessTokenManager {
         | undefined;
       return { res, parsed };
     }, 'access token request');
+    let body: Awaited<ReturnType<typeof attempt>>;
+    try {
+      body = await attempt();
+    } catch {
+      body = await attempt();
+    }
     const token = body.parsed?.access_token;
     if (!body.res.ok || typeof token !== 'string' || token.length === 0) {
       throw new Error(`qqbot: access token request failed (${body.res.status})`);

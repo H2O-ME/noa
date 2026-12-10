@@ -59,6 +59,16 @@ export interface CompactionHost {
   notice(text: string): void;
   /** The session's anchor state, reset when the surface is spliced. */
   anchors(): UsageAnchorState;
+  /**
+   * The pressure policy's retained-tail budget in tokens, read live (DSH
+   * retention). Optional: a host that has no policy (a bare kernel test)
+   * keeps the strategy's char-budget default.
+   */
+  retainTokens?: () => number | undefined;
+  /** The summary output cap in tokens (DSH `maxTokens`). Optional. */
+  summaryMaxTokens?: () => number | undefined;
+  /** The system prompt replayed as the summary request's warm prefix. Optional. */
+  systemPrompt?: () => string | undefined;
 }
 
 /**
@@ -80,8 +90,14 @@ export class CompactionRunner {
 
   constructor(
     private readonly host: CompactionHost,
-    /** The auto-compact threshold; absent disables the boundary gates entirely. */
-    private readonly autoCompactLimit: number | undefined,
+    /**
+     * The auto-compact threshold, read LIVE (a thunk): the window/policy
+     * resolves per session open and re-resolves on `/model`, so a captured
+     * number would gate against the previous model's window. Absent (no
+     * thunk, or it answers undefined) disables the boundary gates entirely —
+     * overflow recovery stays available regardless.
+     */
+    private readonly autoCompactLimit: (() => number | undefined) | undefined,
     /** The assembly owns per-request gating for headless runs (see `gate`). */
     private readonly perRequestCompact: boolean,
   ) {}
@@ -128,6 +144,32 @@ export class CompactionRunner {
   }
 
   /**
+   * A manual compaction with an explicit retention budget (DSH `compactNow`).
+   *
+   * The overflow-recovery path uses it: the provider just said the surface is
+   * too long, so the retained tail is 0 tokens and the whole shadowable span
+   * goes. It drives the SAME interlock as `run` — a second compaction while
+   * one is in flight is refused, never queued.
+   */
+  async compactNow(): Promise<CompactedSession> {
+    if (this.active) throw new Error('a compaction is already running');
+    this.active = true;
+    this.controller = new AbortController();
+    this.host.setPhase('compacting');
+    this.host.publishStart('auto');
+    const promise = this.execute('auto', { retainTokens: 0 });
+    this.inflight = promise.catch(() => undefined);
+    try {
+      return await promise;
+    } finally {
+      this.active = false;
+      this.controller = undefined;
+      this.inflight = undefined;
+      this.host.setPhase(this.host.running() ? 'tool' : 'idle');
+    }
+  }
+
+  /**
    * The compaction itself. The run-boundary gates (pre/post) call THIS rather
    * than `compact()`: they fire from inside the run loop, where `running` is
    * true by definition, so the public guard rejected *every* automatic
@@ -154,15 +196,30 @@ export class CompactionRunner {
   }
 
   /** The compaction body; `run` owns the interlock and the phase. */
-  private async execute(trigger: 'auto' | 'manual'): Promise<CompactedSession> {
+  private async execute(
+    trigger: 'auto' | 'manual',
+    override?: { readonly retainTokens?: number },
+  ): Promise<CompactedSession> {
     try {
       const strategy = this.host.strategy() ?? compactSession;
+      // Retention precedence: an explicit override (overflow-recovery's 0)
+      // wins over the host policy; the host's live policy wins over the
+      // strategy's char-budget default. The warm-prefix replay (system +
+      // tools) rides only when the host answers — a bare kernel gets the
+      // bare shape, which the strategy handles.
+      const retainTokens = override?.retainTokens ?? this.host.retainTokens?.();
+      const summaryMaxTokens = this.host.summaryMaxTokens?.();
+      const systemPrompt = this.host.systemPrompt?.();
       const outcome = await strategy({
         client: this.host.provider(),
         session: this.host.session(),
         messages: this.host.messages(),
         trigger,
         signal: this.controller?.signal,
+        ...(retainTokens !== undefined ? { retainTokens } : {}),
+        ...(summaryMaxTokens !== undefined ? { summaryMaxTokens } : {}),
+        ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        ...(systemPrompt !== undefined ? { tools: this.host.requestTools() } : {}),
       });
       // The session owns the commit: splice in place, reset anchors, publish.
       this.host.commitCompaction(trigger, outcome);
@@ -176,7 +233,7 @@ export class CompactionRunner {
   /** Shared auto-compact contract: which guard runs where (pre = before the
    * first request of a run, post = after a run whose prompt tokens exceeded). */
   private async gate(where: 'pre' | 'post'): Promise<void> {
-    const limit = this.autoCompactLimit;
+    const limit = this.autoCompactLimit?.();
     if (limit === undefined || this.host.closed() || this.perRequestCompact) return;
     const anchors = this.host.anchors();
     const messages = this.host.messages();

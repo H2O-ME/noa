@@ -22,8 +22,12 @@ export const OP = {
   HEARTBEAT_ACK: 11,
 } as const;
 
-/** 群聊 + 单聊（C2C）事件 intent（1<<25 = 33554432）。 */
-export const INTENT_GROUP_AND_C2C = 1 << 25;
+/**
+ * Intent bits — the Hermes qqbot full set (`adapter.py`): C2C 私聊(25) +
+ * 群 @ 消息(30) + 私信(12) + 互动(26)。多订阅收到的事件在入站侧按类型分流，
+ * 未处理的被静默忽略；漏订阅的代价是互动按钮永远收不到。
+ */
+export const INTENT_GROUP_AND_C2C = (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26);
 
 /**
  * A connection that dies this fast never did any work, so it is a symptom rather
@@ -33,6 +37,31 @@ export const INTENT_GROUP_AND_C2C = 1 << 25;
  */
 const QUICK_DISCONNECT_MS = 5_000;
 const MAX_QUICK_DISCONNECTS = 3;
+
+/**
+ * Close codes that mean "this bot cannot come back by reconnecting"
+ * (Hermes `_FATAL_CLOSE_CODES`): 4001 unauthorized, 4002/4010-4014/4912-4915
+ * disabled/deleted/invalid intents. Reconnecting into them just loops.
+ */
+const FATAL_CLOSE_CODES = new Map<number, string>([
+  [4001, 'unauthorized'],
+  [4002, 'invalid intents'],
+  [4010, 'disabled'],
+  [4011, 'bot deleted'],
+  [4012, 'invalid intents'],
+  [4013, 'invalid intents'],
+  [4014, 'invalid intents'],
+  [4912, 'disabled'],
+  [4913, 'bot deleted'],
+  [4914, 'unauthorized'],
+  [4915, 'unauthorized'],
+]);
+
+/**
+ * Session-invalid codes (`_SESSION_INVALID_CLOSE_CODES`): the session is
+ * dead, Resume cannot revive it — clear and re-Identify.
+ */
+const SESSION_INVALID_CLOSE_CODES = new Set<number>([4006, 4007, 4009, 4900, 4901, 4902, 4903, 4904, 4905, 4906, 4907, 4908, 4909, 4910, 4911]);
 
 export interface GatewayDispatch {
   /** 事件类型（GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE / READY …）。 */
@@ -48,7 +77,12 @@ export interface GatewaySocket {
   send(data: string): void;
   close(): void;
   onMessage(cb: (data: string) => void): void;
-  onClose(cb: (hadError: boolean) => void): void;
+  /**
+   * Close notification carrying the WS close code when the runtime provides
+   * one (Hermes reads `msg.data` for exactly this: 4004/4008/4009/… decide
+   * the recovery). Absent code = unknown.
+   */
+  onClose(cb: (info: { code?: number; reason?: string }) => void): void;
 }
 
 export type SocketFactory = (url: string) => Promise<GatewaySocket>;
@@ -68,7 +102,7 @@ export interface QqGatewayOptions {
   /** 与 `AccessTokenManager` 同源；网关本身只用 token，保留供调用方标注。 */
   appId: CredentialSource;
   token: AccessTokenManager;
-  /** GET /gateway/bot 的替代（测试注入）。 */
+  /** GET /gateway 的替代（测试注入）。 */
   resolveGatewayUrl: () => Promise<string>;
   socketFactory: SocketFactory;
   onDispatch: (event: GatewayDispatch) => void;
@@ -100,7 +134,10 @@ export class QqGateway {
   private sessionId: string | undefined;
   private lastSeq: number | undefined;
   private heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
-  private ackDeadline: ReturnType<typeof setTimeout> | undefined;
+  /** Wall-clock of the last op11 (or HELLO): the liveness anchor. */
+  private lastAckAt: number | undefined;
+  // (The send interval is startHeartbeat's argument; the ACK budget derives
+  // from it per beat — no separate field needed.)
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   /** Wakes the reconnect wait on `close()`, so no dial chain outlives the gateway. */
   private reconnectWake: (() => void) | undefined;
@@ -153,7 +190,7 @@ export class QqGateway {
     socket.onMessage((data) => {
       if (this.isCurrent(gen)) this.onFrame(data, gen);
     });
-    socket.onClose(() => {
+    socket.onClose((info) => {
       if (!this.isCurrent(gen)) return;
       // A connection closes ONCE for this gateway. `op7`/`op9` and a real socket
       // drop both surface as `close`, and a server that sends op9 and then drops
@@ -164,7 +201,7 @@ export class QqGateway {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.stopTimers();
-      void this.scheduleReconnect(this.noteDisconnect());
+      void this.handleClose(info?.code, this.noteDisconnect(info?.code));
     });
   }
 
@@ -228,15 +265,16 @@ export class QqGateway {
    * 抬到上限并说清要检查什么，而不是以 1s 的节奏无限重连、把日志刷成一片。
    * @returns the reason line for the reconnect log.
    */
-  private noteDisconnect(): string {
+  private noteDisconnect(code?: number): string {
     const at = this.connectedAt;
     this.connectedAt = undefined;
-    if (at === undefined) return 'connection closed';
+    const suffix = code !== undefined ? ` (code ${code})` : '';
+    if (at === undefined) return `connection closed${suffix}`;
     const lasted = Date.now() - at;
     if (lasted >= QUICK_DISCONNECT_MS) {
       // A connection that lasted is evidence the setup works; the streak resets.
       this.quickDisconnects = 0;
-      return 'connection closed';
+      return `connection closed${suffix}`;
     }
     this.quickDisconnects += 1;
     if (this.quickDisconnects >= MAX_QUICK_DISCONNECTS) {
@@ -245,9 +283,62 @@ export class QqGateway {
         + '请检查：1) AppID / AppSecret 是否正确；2) 机器人是否已在 QQ 开放平台获得所需的权限。',
       );
       this.backoffMs = this.opts.maxBackoffMs ?? 30_000;
-      return `quick disconnect ×${this.quickDisconnects} — backing off`;
+      return `quick disconnect ×${this.quickDisconnects} — backing off${suffix}`;
     }
-    return `quick disconnect (${lasted}ms) ×${this.quickDisconnects}`;
+    return `quick disconnect (${lasted}ms) ×${this.quickDisconnects}${suffix}`;
+  }
+
+  /**
+   * Close-code recovery (Hermes `adapter.py` `_listen_loop`, same table):
+   *
+   *  - 4004 invalid token → invalidate the cached token, reconnect;
+   *  - 4008 rate limited → wait 60s, then reconnect;
+   *  - 4006/4007/4009/49xx session error → clear session_id+seq, re-Identify
+   *    (4009 is the platform's "session expired" — re-Identify in-process,
+   *    never a process restart);
+   *  - 4010/4011/4012/4013/4014/4912/4913/4914/4915… see `FATAL_CLOSE_CODES`
+   *    below: bot disabled/deleted/unauthorized — stop, say what to check.
+   *
+   * Sleep/wake: a wall-clock jump over 300s since the last loop iteration
+   * (this loop's own cadence is the reconnect chain) resets the backoff
+   * state, so suspend/wake cannot burn the quick-disconnect budget.
+   */
+  private async handleClose(code: number | undefined, reason: string): Promise<void> {
+    if (code !== undefined) {
+      const fatal = FATAL_CLOSE_CODES.get(code);
+      if (fatal !== undefined) {
+        this.log(`qqbot: bot is ${fatal} (close ${code}) — check the QQ Open Platform; not reconnecting`);
+        this.setState('closed');
+        return;
+      }
+      if (code === 4004) {
+        this.log('qqbot: invalid token (4004), refreshing and reconnecting');
+        this.opts.token.invalidate();
+      } else if (code === 4008) {
+        this.log('qqbot: rate limited (4008), waiting 60s before reconnect');
+        await this.sleepBeforeReconnect(60_000);
+        if (this.disposed) return;
+        void this.scheduleReconnect(reason);
+        return;
+      } else if (SESSION_INVALID_CLOSE_CODES.has(code)) {
+        this.log(`qqbot: session error (${code}), clearing session for re-identify`);
+        this.sessionId = undefined;
+        this.lastSeq = undefined;
+      }
+    }
+    await this.scheduleReconnect(reason);
+  }
+
+  /** Interruptible sleep used by the 4008 path (close() wakes it). */
+  private async sleepBeforeReconnect(ms: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      this.reconnectWake = resolve;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectWake = undefined;
+        this.reconnectTimer = undefined;
+        resolve();
+      }, ms);
+    });
   }
 
   private setState(state: QqGatewayState): void {
@@ -305,7 +396,13 @@ export class QqGateway {
     }
     if (op === OP.HELLO) {
       const interval = frame.d?.['heartbeat_interval'];
-      const ms = typeof interval === 'number' && interval > 0 ? interval : 45_000;
+      const serverMs = typeof interval === 'number' && interval > 0 ? interval : 45_000;
+      // Hermes sends at 80% of the server interval (`adapter.py`): beats land
+      // comfortably inside the server's own window, and one jittered beat
+      // does not read as a dead socket. The ACK deadline is 2.5× the SEND
+      // interval with a 60s floor (one lost ACK tolerated, never more).
+      const ms = Math.round(serverMs * 0.8);
+      this.lastAckAt = Date.now();
       const resume = this.sessionId !== undefined && this.lastSeq !== undefined;
       // Caught: a token failure or a throwing `send` here used to become an
       // unhandled rejection (Node's default for that is process exit), and left
@@ -320,8 +417,9 @@ export class QqGateway {
       return;
     }
     if (op === OP.HEARTBEAT_ACK) {
-      if (this.ackDeadline !== undefined) clearTimeout(this.ackDeadline);
-      this.ackDeadline = undefined;
+      // Proof the socket is still readable; the deadline timer below reads
+      // this timestamp rather than a per-beat timer (Hermes shape).
+      this.lastAckAt = Date.now();
       return;
     }
     if (op === OP.RECONNECT) {
@@ -361,8 +459,19 @@ export class QqGateway {
 
   private startHeartbeat(intervalMs: number, gen: number): void {
     this.stopTimers();
+    this.lastAckAt = Date.now();
     const beat = (): void => {
       if (!this.isCurrent(gen)) return;
+      // ACK liveness (Hermes `ack_timeout = max(interval*2.5, 60s)`): the
+      // timestamp, not a per-beat deadline, so one lost ACK is tolerated and
+      // a deaf peer is still caught within the floor.
+      const ackBudgetMs = Math.max(intervalMs * 2.5, 60_000);
+      if (this.lastAckAt !== undefined && Date.now() - this.lastAckAt > ackBudgetMs) {
+        this.log('heartbeat ack timeout — reconnecting');
+        this.stopTimers();
+        try { this.socket?.close(); } catch { /* already closing */ }
+        return;
+      }
       try {
         this.socket?.send(JSON.stringify({ op: OP.HEARTBEAT, d: this.lastSeq ?? null }));
       } catch (err) {
@@ -375,16 +484,6 @@ export class QqGateway {
         try { this.socket?.close(); } catch { /* socket already gone */ }
         return;
       }
-      // 一个心跳周期内没收到 op11 就判定连接僵死，主动断开触发重连。
-      this.ackDeadline = setTimeout(() => {
-        if (!this.isCurrent(gen)) return;
-        this.log('heartbeat ack timeout — reconnecting');
-        // Clear both timers before closing: the next beat is scheduled for ~the
-        // same instant and would otherwise send on a CLOSING socket. The close
-        // event still drives reconnect, and its stopTimers is idempotent.
-        this.stopTimers();
-        try { this.socket?.close(); } catch { /* already closing */ }
-      }, intervalMs);
       this.heartbeatTimer = setTimeout(beat, intervalMs);
     };
     this.heartbeatTimer = setTimeout(beat, intervalMs);
@@ -392,13 +491,26 @@ export class QqGateway {
 
   private stopTimers(): void {
     if (this.heartbeatTimer !== undefined) clearTimeout(this.heartbeatTimer);
-    if (this.ackDeadline !== undefined) clearTimeout(this.ackDeadline);
     this.heartbeatTimer = undefined;
-    this.ackDeadline = undefined;
   }
+
+  /**
+   * Wall-clock of the last reconnect-loop iteration (sleep/wake detection).
+   * A jump over 300s means the machine suspended: the backoff state resets
+   * so a wake does not inherit hours of accumulated penalty (Hermes
+   * `SLEEP_RESUME_THRESHOLD_SECONDS`).
+   */
+  private lastLoopWallAt = Date.now();
 
   private async scheduleReconnect(reason: string): Promise<void> {
     if (this.disposed) return;
+    const wallJumpMs = Date.now() - this.lastLoopWallAt;
+    this.lastLoopWallAt = Date.now();
+    if (wallJumpMs > 300_000 && (this.backoffMs > 1_000 || this.quickDisconnects > 0)) {
+      this.log(`system sleep/wake suspected (clock jumped ${Math.round(wallJumpMs / 1000)}s); resetting reconnect backoff`);
+      this.backoffMs = 1_000;
+      this.quickDisconnects = 0;
+    }
     this.setState('reconnecting');
     this.log(`reconnecting in ${this.backoffMs}ms (${reason})`);
     await new Promise<void>((resolve) => {

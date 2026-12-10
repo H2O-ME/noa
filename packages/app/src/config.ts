@@ -55,6 +55,14 @@ const configSchema_ = z
          * metadata can detect that; the operator can.
          */
         inputModalities: z.array(z.string().min(1)).min(1).optional(),
+        /**
+         * The operator's own context-window declaration for `provider.model`,
+         * in tokens. When set it wins over models.dev in the pressure policy
+         * (`min(W×0.8, W−O−B)`), which is how a deployment whose gateway alias
+         * models.dev cannot resolve still gets a working auto-compact
+         * threshold instead of standing down to overflow recovery alone.
+         */
+        contextWindow: z.number().int().positive().max(10_000_000).optional(),
         /** Sampling temperature, passed through to the provider. */
         temperature: z.number().min(0).max(2).optional(),
         /** Passed through as `max_tokens` when set. */
@@ -103,9 +111,17 @@ const configSchema_ = z
     maxTurns: z.number().int().positive().max(500).optional(),
     /**
      * Auto-compact threshold in prompt tokens: past it the session is summarized
-     * and restarted. Unset disables it.
+     * and restarted. When set, it wins over the window arithmetic; when unset
+     * the threshold is derived from the model window
+     * (`min(W×0.8, W−O−B)` — see `core/compact-policy.ts`), and when no window
+     * is known at all the gates stand down and only overflow recovery runs.
      */
     autoCompactTokenLimit: z.number().int().positive().max(2_000_000).optional(),
+    /**
+     * Headroom beyond the output reservation in the pressure formula (default
+     * 65,536, DSH). Small-window deployments must lower it to fit.
+     */
+    autoCompactHeadroomTokens: z.number().int().nonnegative().max(1_000_000).optional(),
     /** Token budget for the injected AGENTS.md chain (default 8000). */
     projectDocMaxTokens: z.number().int().positive().max(1_000_000).optional(),
     /**

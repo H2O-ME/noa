@@ -122,7 +122,7 @@ async function harness(
     questions,
     maxTurns: opts?.maxTurns ?? 5,
     cacheDir: () => tmpdir(),
-    ...(opts?.autoCompactLimit !== undefined ? { autoCompactLimit: opts.autoCompactLimit } : {}),
+    ...(opts?.autoCompactLimit !== undefined ? { autoCompactLimit: () => opts.autoCompactLimit } : {}),
     ...(opts?.compact !== undefined ? { compact: opts.compact } : {}),
   });
   const events: KernelEvent[] = [];

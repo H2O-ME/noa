@@ -38,7 +38,7 @@ export interface QqBotChannelOptions {
   brain: (turn: TurnInput, peer: Peer) => Promise<RemoteAnswer>;
   fetchFn?: FetchLike;
   socketFactory?: SocketFactory;
-  /** 默认 GET https://api.sgroup.qq.com/gateway/bot 取 wss 地址。 */
+  /** 默认 GET https://api.sgroup.qq.com/gateway 取 wss 地址。 */
   gatewayUrl?: () => Promise<string>;
   log?: (line: string) => void;
   /**
@@ -70,6 +70,18 @@ export interface QqBotChannelOptions {
   transcribe?: InboundHandlerOptions['transcribe'];
   /** 入站图片落盘所在的 home（测试用）；缺省 = 进程 home。 */
   mediaHomedir?: string;
+  /**
+   * The home peer resolver for cron delivery (the most recent chat). The
+   * plugin supplies it from its PeerTurns pool; absent means cron entries
+   * without an explicit peerId cannot fire.
+   */
+  homePeer?: () => string | undefined;
+  /**
+   * The durable inbox (see `inbox.ts`): claimed before processing, one line
+   * per message, attachments downloaded on receipt. Supplied by the plugin;
+   * absent = memory-only dedup (tests, embedders).
+   */
+  inbox?: InboundHandlerOptions['inbox'];
 }
 
 export interface QqBotChannel {
@@ -110,6 +122,19 @@ export interface QqBotChannel {
   lastMsgIdOf(peerId: string): string | undefined;
   /** 回应一次按钮互动（`PUT /interactions/{id}`）：3 秒内，一次性。 */
   interact(interactionId: string): Promise<void>;
+  /**
+   * Run one cron prompt on one peer (the scheduler's door): brain + reply
+   * seat + held-answer path, all inside the inbound handler. Returns whether
+   * the turn ran (false = channel closed).
+   */
+  fireCron(prompt: string, peerId: string): Promise<boolean>;
+  /** The home peer (most recent chat) for cron delivery, or undefined. */
+  homePeer(): string | undefined;
+  /**
+   * Typing indicator (Hermes `send_typing`): C2C-only input notify debounced
+   * to ~50s; needs the peer's last msg_id. Decorative — failures never throw.
+   */
+  typing(peerId: string): void;
 }
 
 /** 设置页要的那一份连接读数（`QqBotChannel.reading`）：计数口径是**本次运行**。 */
@@ -129,7 +154,7 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
     (async (): Promise<string> => {
       const accessToken = await token.get();
       const body = await withDeadline(async (signal) => {
-        const res = await fetchFn('https://api.sgroup.qq.com/gateway/bot', {
+        const res = await fetchFn('https://api.sgroup.qq.com/gateway', {
           headers: { Authorization: `QQBot ${accessToken}` },
           signal,
         });
@@ -144,6 +169,24 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
       return body.parsed.url;
     });
 
+  /** Last typing-notify per peer (50s debounce, Hermes shape). */
+  const typingSentAt = new Map<string, number>();
+  /**
+   * THE typing seat — one implementation shared by the inbound handler option
+   * and the channel's public `typing()` (they used to be two copies of the
+   * same debounce; a fix to one silently missed the other). Reads the last
+   * msg_id through `inbound`, which is constructed below; the closure only
+   * runs after construction, so the forward reference is safe.
+   */
+  const typingFor = (peerId: string): void => {
+    if (!peerId.startsWith('c2c:')) return;
+    const msgId = inbound.msgIdOf(peerId);
+    if (msgId === undefined) return;
+    const now = Date.now();
+    if (now - (typingSentAt.get(peerId) ?? 0) < 50_000) return;
+    typingSentAt.set(peerId, now);
+    void api.sendTyping(peerId.slice(4), msgId).catch(() => undefined);
+  };
   const inbound = new InboundHandler({
     brain: options.brain,
     // The caller supplies the outbound seam, because the window rule and the
@@ -170,43 +213,56 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
     ...(options.interject !== undefined ? { interject: options.interject } : {}),
     ...(options.transcribe !== undefined ? { transcribe: options.transcribe } : {}),
     ...(options.mediaHomedir !== undefined ? { mediaHomedir: options.mediaHomedir } : {}),
+    ...(options.inbox !== undefined ? { inbox: options.inbox } : {}),
+    // Typing indicator (Hermes `send_typing`): the handler calls it on receipt
+    // and on turn start via the observer; one shared implementation
+    // (`typingFor` above), failures swallowed by design.
+    typing: typingFor,
   });
 
   const send = async (peerId: string, content: string, msgId?: string, rich?: RichSend): Promise<string[]> => {
-    const [kind, openid] = [peerId.slice(0, peerId.indexOf(':')), peerId.slice(peerId.indexOf(':') + 1)];
-    // 媒体在上传后发送：`file_info` 与场景绑定（单/群两套接口），所以换算必须在
-    // 知道对端类型的这一层做，而不是更上面。
+    const sep = peerId.indexOf(':');
+    const kind = peerId.slice(0, sep) === 'group' ? 'group' : 'c2c';
+    const openid = peerId.slice(sep + 1);
+    // 媒体先换 file_info（与场景绑定：单聊/群聊两套上传接口，见 `QqApi`），再走
+    // 同一条发送分发。URL 媒体失败时降级为纯文本链接（Hermes：caption-as-text
+    // 兜底）——正文不丢；本地文件失败没有回落，错误如实上抛。
+    let effectiveRich = rich;
     if (rich?.file !== undefined) {
-      const fileInfo = await api.uploadMedia(kind === 'group' ? 'group' : 'c2c', openid, {
-        fileType: rich.file.fileType,
-        url: rich.file.url,
-      });
-      const richSent =
-        kind === 'group'
-          ? await api.sendGroupMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } })
-          : await api.sendC2CMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } });
-      return richSent.map((m) => m.id);
+      try {
+        const fileInfo = await api.uploadMedia(kind, openid, { fileType: rich.file.fileType, url: rich.file.url });
+        effectiveRich = { fileInfo };
+      } catch (err) {
+        log(`qqbot: media upload failed for ${peerId}, sending the link as text: ${String(err)}`);
+        const link = rich.file.url.length > 0 ? `[文件](${rich.file.url})` : '';
+        const text = content.length > 0 ? `${content}\n${link}` : link;
+        effectiveRich = undefined;
+        const sentFallback = await sendDispatch(kind, openid, text, msgId, undefined);
+        return sentFallback.map((m) => m.id);
+      }
     }
-    // 本地文件（agent 产出的截图等）：分片上传换 file_info 再发。上传与发送都按对端
-    // 场景分开——群文件的 file_info 只能配 `sendGroupMessage`，单聊同理，两套接口
-    // 互相独立（见 `QqApi.uploadLocal`）。
-    if (rich?.localFile !== undefined) {
-      const fileInfo = await api.uploadLocal(kind === 'group' ? 'group' : 'c2c', openid, {
-        fileType: rich.localFile.fileType,
-        path: rich.localFile.path,
+    if (effectiveRich?.localFile !== undefined) {
+      const fileInfo = await api.uploadLocal(kind, openid, {
+        fileType: effectiveRich.localFile.fileType,
+        path: effectiveRich.localFile.path,
       });
-      const richSent =
-        kind === 'group'
-          ? await api.sendGroupMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } })
-          : await api.sendC2CMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), rich: { fileInfo } });
-      return richSent.map((m) => m.id);
+      effectiveRich = { fileInfo };
     }
-    const sent =
-      kind === 'group'
-        ? await api.sendGroupMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), ...(rich !== undefined ? { rich } : {}) })
-        : await api.sendC2CMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), ...(rich !== undefined ? { rich } : {}) });
+    const sent = await sendDispatch(kind, openid, content, msgId, effectiveRich);
     return sent.map((m) => m.id);
   };
+
+  /** ONE send dispatch (c2c/group differ only by endpoint — see `QqApi`). */
+  const sendDispatch = async (
+    kind: 'c2c' | 'group',
+    openid: string,
+    content: string,
+    msgId: string | undefined,
+    rich: RichSend | undefined,
+  ): Promise<Array<{ id: string }>> =>
+    kind === 'group'
+      ? await api.sendGroupMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), ...(rich !== undefined ? { rich } : {}) })
+      : await api.sendC2CMessage(openid, { content, ...(msgId !== undefined ? { msgId } : {}), ...(rich !== undefined ? { rich } : {}) });
 
   const interact = async (interactionId: string): Promise<void> => {
     await api.respondInteraction(interactionId);
@@ -232,6 +288,9 @@ export function createQqBotChannel(options: QqBotChannelOptions): QqBotChannel {
     send,
     lastMsgIdOf: (peerId) => inbound.msgIdOf(peerId),
     interact,
+    fireCron: (prompt, peerId) => inbound.fireCron(prompt, peerId),
+    homePeer: () => options.homePeer?.(),
+    typing: typingFor,
     reading: async () => ({ ...inbound.stats(), ...(started ? { botName: await api.botName() } : {}) }),
     start: async () => {
       // The gateway is terminal by design, so a "restart" here would report a

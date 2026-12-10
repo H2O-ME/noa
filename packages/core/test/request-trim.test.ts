@@ -140,11 +140,21 @@ describe('microMessages', () => {
 });
 
 describe('trimRequestMessages', () => {
+  it('is a no-op with no policy (cache discipline: byte-identical wire)', () => {
+    const messages: AgentMessage[] = [user('start')];
+    for (let i = 0; i < 60; i++) messages.push(...toolTurn('work', `body ${i}`));
+    // No policy = no trim: DSH does no request-level edits at all, and ZCode
+    // ships microcompact off — speculatively placeholdering old bodies busts
+    // the prefix cache every turn (see request-trim.ts header).
+    expect(trimRequestMessages(messages)).toBe(messages);
+    expect(trimRequestMessages(messages, {})).toBe(messages);
+  });
+
   it('snips before microing on one fresh array, input never mutated', () => {
     const messages: AgentMessage[] = [user('start')];
     for (let i = 0; i < 60; i++) messages.push(...toolTurn('work', `body ${i}`));
     const before = messages.length;
-    const out = trimRequestMessages(messages);
+    const out = trimRequestMessages(messages, { snip: true, micro: true });
     expect(messages).toHaveLength(before);
     expect(out).not.toBe(messages);
     expect(pairingHolds(out)).toBe(true);

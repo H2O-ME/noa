@@ -49,7 +49,7 @@ import { modelControl } from './runtime-models.js';
 import { openAgentSession, type OpenSessionOptions, type PermissionService } from './runtime-session.js';
 import { makeKernelAskWiring, kernelAskAudit } from './session-ask.js';
 import type { ApprovalPolicyCell } from './permission.js';
-import { embeddingsProvider, executionEnvironmentProvider, modelControlProvider, modelDefaultsProvider, pluginConfigProvider, pricingProvider, transcriptionProvider } from './plugin-services.js';
+import { cronFireProvider, embeddingsProvider, executionEnvironmentProvider, modelControlProvider, modelDefaultsProvider, pluginConfigProvider, pricingProvider, transcriptionProvider } from './plugin-services.js';
 import {
   approvalProvider,
   compactionProvider,
@@ -61,6 +61,8 @@ import {
   surfaceRegistryProvider,
   userQuestionsProvider,
 } from './services.js';
+import { resolvePressureFor, PressureWarner, type PressureKnobs } from './pressure.js';
+import type { CompactPressure } from '@noa/core';
 /** What the assembly mutates: the parts a workspace/mode change re-points. */
 export interface State {
   rootDir: string;
@@ -197,6 +199,13 @@ export interface Environment {
   setPluginEnabled(name: string, enabled: boolean): Promise<readonly string[]>;
   /** Flip one skill's switch: persist the disable list, then reload the index. */
   setSkillEnabled(name: string, enabled: boolean): Promise<readonly string[]>;
+  /**
+   * The pressure policy for the model in force, resolved live (see
+   * `pressure.ts`). `undefined` when no window is known and no explicit
+   * limit was set — the threshold gates stand down and overflow recovery
+   * covers the case alone.
+   */
+  pressure(): import('@noa/core').CompactPressure | undefined;
 }
 
 /** Build the container, publish the capability providers, wire the closures. */
@@ -280,6 +289,7 @@ export function createEnvironment(opts: CreateKernelOptions): Environment {
     describePlugins: () => describePlugins(env),
     setPluginEnabled: (name, enabled) => setPluginEnabled(env, name, enabled),
     setSkillEnabled: (name, enabled) => setSkillEnabled(env, name, enabled),
+    pressure: () => resolvePressureCached(env, opts),
   };
 
   // ── capability providers: one plugin per seam ───────────────────────────
@@ -295,6 +305,9 @@ export function createEnvironment(opts: CreateKernelOptions): Environment {
   // each call, and the loader diffs rows by plugin identity — two calls would
   // look like a different provider and re-activate the seam on every roster.
   const embedderProvider = embeddingsProvider(opts.embedder);
+  // Same conditional-publish discipline as the embedding seam: the cron
+  // plugin reads this with `ctx.get` and never starts its clock without it.
+  const cronFireSeam = cronFireProvider(opts.cronSink);
   // Same conditional-publish discipline as the embedding seam: a voice-capable
   // channel reads this with `ctx.get` and degrades to 「未配置转写」when absent.
   const transcriberProvider = transcriptionProvider(opts.transcriber);
@@ -327,6 +340,7 @@ export function createEnvironment(opts: CreateKernelOptions): Environment {
     // why absence is spelled as an absent service and not as a client that
     // throws: a consumer can act on the first and only trip over the second.
     ...(embedderProvider === undefined ? [] : [embedderProvider]),
+    ...(cronFireSeam === undefined ? [] : [cronFireSeam]),
     ...(transcriberProvider === undefined ? [] : [transcriberProvider]),
     ...(pricingSeam === undefined ? [] : [pricingSeam]),
     ...(modelSeat === undefined ? [] : [modelSeat]),
@@ -391,6 +405,10 @@ async function openSession(
       compact: (options: CompactSessionOptions): Promise<CompactedSession> =>
         env.root.must(compactionKey).run(options),
       perRequestCompact: opts.perRequestCompact === true,
+      // The pressure policy, read live (see `pressure.ts`): the threshold and
+      // retention follow the model in force, so a `/model` switch re-prices
+      // them without reopening the session.
+      compactPressure: () => env.pressure(),
       ...(opts.titleProvider === undefined ? {} : { titleProvider: opts.titleProvider }),
       ...(opts.reviewer === undefined ? {} : { reviewer: opts.reviewer }),
       // Input modalities of the model in force, read per request. The provider
@@ -441,6 +459,53 @@ async function loadWorkspace(env: Environment, maxDocTokens?: number): Promise<S
   env.state.allSkills = all;
   env.state.skills = all.filter((skill) => !off.has(skill.name));
   return env.state.skills;
+}
+
+/**
+ * The resolved pressure policy, cached per model in force.
+ *
+ * Resolution is async (the catalog port answers live), but `Environment.
+ * pressure()` is synchronous — the gates read it per request. So the cache
+ * holds the last resolved policy plus a promise for the in-flight one: the
+ * first read after a model switch returns the PREVIOUS policy immediately
+ * (stale by one resolution, never a block), and the next read sees the new
+ * one. A resolution that fails leaves the previous policy standing. The
+ * warn-once ledger is per-environment, so a failed target warns once per
+ * kernel lifetime, not per call.
+ */
+const pressureCache = new WeakMap<Environment, {
+  model: string;
+  policy: CompactPressure | undefined;
+  inflight: Promise<void> | undefined;
+  warner: PressureWarner;
+}>();
+
+function resolvePressureCached(env: Environment, opts: CreateKernelOptions): CompactPressure | undefined {
+  const model = opts.model ?? env.provider.model ?? '';
+  let slot = pressureCache.get(env);
+  if (slot === undefined) {
+    slot = { model, policy: undefined, inflight: undefined, warner: new PressureWarner() };
+    pressureCache.set(env, slot);
+  }
+  if (slot.model !== model) {
+    slot.model = model;
+    slot.inflight = resolvePressureFor(model, opts.modelCatalog, env.provider.maxTokens, pressureKnobs(opts), slot.warner)
+      .then((policy) => {
+        slot!.policy = policy;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        slot!.inflight = undefined;
+      });
+  }
+  return slot.policy;
+}
+
+function pressureKnobs(opts: CreateKernelOptions): PressureKnobs {
+  return {
+    ...(opts.config.autoCompactTokenLimit !== undefined ? { explicitLimit: opts.config.autoCompactTokenLimit } : {}),
+    ...(opts.config.autoCompactHeadroomTokens !== undefined ? { headroomTokens: opts.config.autoCompactHeadroomTokens } : {}),
+  };
 }
 
 /**

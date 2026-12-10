@@ -79,6 +79,15 @@ export function helpText(): string {
   noa --check          只做启动检查：装配内核、按通道行的真实状态报告，然后退出
   noa --check --json   同上，输出 JSON（给 systemd / 服务管理器读）
 
+主动发送（独立进程，不启动机器人）：
+  noa send --type c2c --target <openid> --content "你好"
+  noa send --type group --target <openid> --content-file 文件.txt --format markdown
+  noa send --type c2c --target <openid> --image 图.png [--content "配文"]
+  noa send --type c2c --target <openid> --video 视频.mp4
+  noa send --type c2c --target <openid> --voice 语音.silk
+  noa send --type c2c --target <openid> --file 文件.pdf
+  凭据缺省读配置里 @noa/channel-qq 行的 appId/clientSecret，也可用 --app-id/--secret。
+
 选项：
   --workspace <dir>   指定工作区（覆盖配置里的 workspace）
   -h, --help          显示本帮助
